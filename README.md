@@ -39,6 +39,38 @@ dejavu summary
 
 ---
 
+## 🖥️ Interactive Dashboard
+
+Running `dejavu` with no arguments opens a full-screen terminal application (alternate screen buffer). It fills the entire Windows Terminal viewport and adapts to resizing:
+
+- **Wide (140+ columns)** — full sidebar, four metric cards per row, split panels, full tables.
+- **Medium (100–139)** — full sidebar, two-column content, compact metadata.
+- **Narrow (80–99)** — compact sidebar, single-column panels, condensed tables.
+- **Very narrow (<80)** — compact navigation strip and a resize hint.
+
+Keyboard controls (also available in the in-app `?` help overlay and status bar):
+
+| Key | Action |
+| --- | --- |
+| `1`–`9` | Switch section (Overview, Projects, Git, Pull Requests, Timeline, Search, Sessions, Settings, Diagnostics) |
+| `↑` / `↓` | Move selection |
+| `←` / `→` | Cycle filter tabs |
+| `PgUp` / `PgDn` | Page through lists |
+| `Home` / `End` | First / last row |
+| `Enter` | Inspect selected item |
+| `Esc` | Back / close overlay / leave search input |
+| `/` | Focus the inline filter or search input |
+| `F` | Cycle quick filter (Pull Requests) |
+| `S` | Cycle sort order (Pull Requests) |
+| `R` | Refresh from the local database |
+| `P` | Pause / resume tracking (requires confirmation) |
+| `?` | Help overlay |
+| `Q` or `Ctrl+C` | Exit and restore the terminal |
+
+The dashboard reads only from the local SQLite store. Test-generated repositories are detected and excluded from the user-facing Projects view (they remain in storage and are reported in Diagnostics). Unknown, stale and zero values are labelled distinctly.
+
+---
+
 ## 🛠️ Command Reference
 
 ### Onboarding & Diagnostics
