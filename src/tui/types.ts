@@ -1,0 +1,213 @@
+/** Shared domain types for the DEJAVU terminal application. */
+
+export type ViewId =
+  | 'overview'
+  | 'projects'
+  | 'git'
+  | 'prs'
+  | 'timeline'
+  | 'search'
+  | 'sessions'
+  | 'settings'
+  | 'diagnostics';
+
+export type PrFilter = 'all' | 'open' | 'merged' | 'failed' | 'review' | 'pending' | 'closed';
+export type GitTab = 'commits' | 'branches' | 'repositories';
+export type TimelineFilter = 'all' | 'git' | 'github' | 'terminal' | 'files';
+export type HealthState = 'ok' | 'warning' | 'error' | 'unknown';
+
+export interface ProjectRecord {
+  id: string;
+  name: string;
+  path: string;
+  lastActivityAt: string | null;
+  repositoryId: string | null;
+  repositoryFullName: string | null;
+  remoteUrl: string | null;
+  defaultBranch: string | null;
+  currentBranch: string | null;
+  commitCount: number;
+  openPrCount: number;
+  isFixture: boolean;
+}
+
+export interface RepositoryRecord {
+  id: string;
+  fullName: string;
+  localPath: string;
+  remoteUrl: string | null;
+  defaultBranch: string | null;
+  updatedAt: string | null;
+  commitCount: number;
+  branchCount: number;
+  openPrCount: number;
+  isFixture: boolean;
+}
+
+export interface CommitRecord {
+  id: string;
+  repositoryId: string;
+  repositoryName: string;
+  hash: string;
+  message: string;
+  author: string | null;
+  committedAt: string;
+}
+
+export interface BranchRecord {
+  id: string;
+  repositoryId: string;
+  repositoryName: string;
+  branch: string;
+  firstSeenAt: string;
+  lastSeenAt: string;
+  isCurrent: boolean;
+}
+
+export interface PullRequestRecord {
+  id: string;
+  repositoryId: string;
+  repositoryName: string;
+  number: number;
+  title: string;
+  state: string;
+  author: string | null;
+  sourceBranch: string | null;
+  targetBranch: string | null;
+  url: string | null;
+  updatedAt: string | null;
+  createdAt: string | null;
+  mergedAt: string | null;
+  reviewDecision: string | null;
+  failedChecks: number;
+  pendingChecks: number;
+  checkCount: number;
+  reviewCount: number;
+  lastSyncAt: string | null;
+}
+
+export type CheckStatus = 'failed' | 'pending' | 'passed' | 'unknown';
+export type ReviewStatus = 'changes' | 'approved' | 'awaiting' | 'reviewed' | 'unknown';
+
+export interface EventRecord {
+  id: string;
+  type: string;
+  occurredAt: string;
+  projectId: string | null;
+  projectName: string | null;
+  repositoryId: string | null;
+  repositoryName: string | null;
+  branch: string | null;
+  commitId: string | null;
+  prId: string | null;
+  sessionId: string | null;
+  source: string;
+  association: string;
+  confidence: number;
+  syncStatus: string;
+}
+
+export interface SessionRecord {
+  id: string;
+  shell: string;
+  startedAt: string;
+  endedAt: string | null;
+  commandCount: number;
+  isActive: boolean;
+}
+
+export interface CommandRecord {
+  id: string;
+  sessionId: string;
+  command: string;
+  cwd: string | null;
+  executedAt: string;
+  exitStatus: number | null;
+  source: string;
+  isAdmin: boolean;
+}
+
+export interface AttentionItem {
+  kind: 'failed-ci' | 'changes-requested' | 'awaiting-review' | 'pending-ci';
+  prNumber: number;
+  repositoryName: string;
+  title: string;
+  detail: string;
+}
+
+export interface DayBucket {
+  date: string;
+  label: string;
+  count: number;
+  commits: number;
+}
+
+export interface DashboardCounts {
+  projects: number;
+  fixtureProjects: number;
+  repositories: number;
+  commits: number;
+  branches: number;
+  prs: number;
+  openPrs: number;
+  mergedPrs: number;
+  failedChecksPrs: number;
+  reviewRequiredPrs: number;
+  pendingChecksPrs: number;
+  commands: number;
+  sessions: number;
+  events: number;
+  reviews: number;
+  checkRuns: number;
+}
+
+export interface DashboardSnapshot {
+  generatedAt: string;
+  dbPath: string;
+  projects: ProjectRecord[];
+  fixtures: ProjectRecord[];
+  repositories: RepositoryRecord[];
+  commits: CommitRecord[];
+  branches: BranchRecord[];
+  prs: PullRequestRecord[];
+  events: EventRecord[];
+  sessions: SessionRecord[];
+  commands: CommandRecord[];
+  counts: DashboardCounts;
+  activityByDay: DayBucket[];
+  attention: AttentionItem[];
+  tracking: { isEnabled: boolean; isPaused: boolean };
+  github: {
+    lastSyncAt: string | null;
+    hasData: boolean;
+    isStale: boolean;
+    syncedPrs: number;
+    syncedReviews: number;
+    syncedChecks: number;
+  };
+  health: { database: HealthState; github: HealthState; tracking: HealthState };
+}
+
+export interface SearchResult {
+  id: string;
+  category: 'event' | 'command' | 'pull-request' | 'project' | 'commit';
+  timestamp: string | null;
+  title: string;
+  subtitle: string;
+  context: string;
+  isAdmin: boolean;
+  projectName: string | null;
+}
+
+export interface DetailSection {
+  label: string;
+  value: string;
+  tone?: 'default' | 'good' | 'warn' | 'bad' | 'muted';
+}
+
+export interface DetailData {
+  title: string;
+  subtitle: string;
+  sections: DetailSection[];
+  lines?: string[];
+}
