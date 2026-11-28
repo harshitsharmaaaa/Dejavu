@@ -1,0 +1,35 @@
+import { Command } from 'commander';
+import { VERSION } from '../core/version.js';
+import { registerInitCommand } from './commands/init.js';
+import { registerProjectsCommand } from './commands/projects.js';
+import { registerGitCommand } from './commands/git.js';
+import { registerPrsCommand } from './commands/prs.js';
+import { registerTimelineCommand } from './commands/timeline.js';
+import { registerTodayCommand } from './commands/today.js';
+import { registerWeekCommand } from './commands/week.js';
+import { registerSummaryCommand } from './commands/summary.js';
+import { registerSearchCommand } from './commands/search.js';
+import { registerExportCommand } from './commands/export.js';
+import { registerPurgeCommand } from './commands/purge.js';
+
+export function buildProgram(): Command {
+  const program = new Command();
+  program.name('dejavu').version(VERSION).description('Local-first developer activity intelligence for Windows.');
+  registerInitCommand(program);
+  registerProjectsCommand(program);
+  registerGitCommand(program);
+  registerPrsCommand(program);
+  registerTimelineCommand(program);
+  registerTodayCommand(program);
+  registerWeekCommand(program);
+  registerSummaryCommand(program);
+  registerSearchCommand(program);
+  registerExportCommand(program);
+  registerPurgeCommand(program);
+  return program;
+}
+
+export async function runCli(argv: string[]): Promise<void> {
+  const program = buildProgram();
+  await program.parseAsync(argv, { from: 'user' });
+}
