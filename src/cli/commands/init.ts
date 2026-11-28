@@ -1,131 +1,302 @@
 import { Command } from 'commander';
+import { createInterface } from 'readline';
 import { openDatabase } from '../../core/db/database.js';
 import { runMigrations } from '../../core/db/migrations.js';
 import { Store } from '../../core/db/store.js';
 import { detectEnvironment } from '../../core/env/detect.js';
 import { redactSecrets } from '../../core/secrets/redaction.js';
-import { getDefaultScanRoots, loadConfig } from '../../core/config/config.js';
+import { getDefaultScanRoots, loadConfig, saveConfig } from '../../core/config/config.js';
 import { discoverGitRepos } from '../../core/discovery.js';
 import { PowerShellHistoryCollector } from '../../sources/history.js';
 import { GitCliClient } from '../../git/client.js';
 import { GhCliGitHubClient } from '../../github/client.js';
+import { syncGitHub } from '../../github/sync.js';
+import { enableShellIntegration, getShellStatus } from '../../shell/powershell.js';
+import { JsonlEventIngestion } from '../../sources/ingestion.js';
+import { startDashboard } from '../../tui/app.js';
 
-export async function runInit(): Promise<void> {
-  const env = detectEnvironment();
+export interface InitOptions {
+  nonInteractive?: boolean;
+  scanRoot?: string[];
+  skipGithub?: boolean;
+  skipShell?: boolean;
+  skipHistory?: boolean;
+  enableShell?: boolean;
+}
+
+async function promptUser(question: string, defaultAnswer = 'y'): Promise<string> {
+  if (!process.stdin.isTTY) return defaultAnswer;
+  const rl = createInterface({ input: process.stdin, output: process.stdout });
+  return new Promise((resolve) => {
+    rl.question(question, (answer) => {
+      rl.close();
+      resolve(answer.trim() || defaultAnswer);
+    });
+  });
+}
+
+export async function runInit(options: InitOptions = {}): Promise<void> {
+  const isInteractive = !options.nonInteractive && process.stdin.isTTY;
   const config = loadConfig();
-  const roots = config.scanRoots.length > 0 ? config.scanRoots : getDefaultScanRoots();
 
-  console.log('Welcome to DEJAVU.');
-  console.log('Let us reconstruct your developer history.');
-  console.log('');
+  console.log('======================================================');
+  console.log('  DEJAVU — Developer Activity Intelligence for Windows');
+  console.log('======================================================\n');
 
-  console.log('[1/7] Detecting Windows environment');
-  console.log('  OS: ' + env.os + ' | Shell: ' + env.shell + ' | Terminal: ' + env.terminal);
+  // STEP 1 — Environment detection
+  console.log('[STEP 1/10] Detecting environment...');
+  const env = detectEnvironment();
+  console.log(`  OS:               ${env.os} (${env.osRelease})`);
+  console.log(`  Node.js:          ${env.nodeVersion}`);
+  console.log(`  PowerShell:       ${env.powershell.version || 'unavailable'} (${env.powershell.edition || 'standard'})`);
+  console.log(`  Git:              ${env.gitAvailable ? 'installed (' + env.gitVersion + ')' : 'NOT FOUND'}`);
+  console.log(`  GitHub CLI:       ${env.ghAvailable ? (env.ghAuthenticated ? 'authenticated as @' + env.ghUser : 'installed (unauthenticated)') : 'NOT FOUND'}`);
+  console.log(`  App Data:         ${env.appDataDir}`);
 
+  // STEP 2 — Explain and obtain permissions
+  let enableShell = options.enableShell || false;
+  let scanRoots = options.scanRoot && options.scanRoot.length > 0 ? options.scanRoot : config.scanRoots;
+  if (scanRoots.length === 0) {
+    scanRoots = getDefaultScanRoots();
+  }
+
+  if (isInteractive) {
+    console.log('\n[STEP 2/10] Configuration & Permissions:');
+    console.log('  DEJAVU operates strictly local-first. No activity or code leaves your machine.');
+    console.log('  It collects shell command history, git commits/branches, and GitHub pull requests.');
+
+    if (!options.enableShell && !options.skipShell) {
+      const answer = await promptUser('  Enable continuous PowerShell terminal tracking? [y/N]: ', 'n');
+      enableShell = answer.toLowerCase() === 'y';
+    }
+  } else {
+    console.log('\n[STEP 2/10] Permissions: Running in non-interactive mode with standard defaults.');
+  }
+
+  // STEP 3 — Initialize local storage
+  console.log('\n[STEP 3/10] Initializing local database...');
   const db = openDatabase();
   runMigrations(db);
-  const store = new Store(db);
 
-  console.log('[2/7] Discovering terminal history');
-  const history = await new PowerShellHistoryCollector().import();
-  for (const command of history.commands) {
-    command.command = redactSecrets(command.command);
-    store.insertCommand(command);
+  // Validate integrity
+  try {
+    const check = db.prepare('PRAGMA integrity_check').get() as { integrity_check?: string };
+    if (check.integrity_check !== 'ok') {
+      console.log('  Warning: SQLite integrity check reported: ' + check.integrity_check);
+    } else {
+      console.log('  Database integrity check: OK.');
+    }
+  } catch {
+    // Continue
   }
-  console.log('  PSReadLine history entries imported: ' + history.commands.length);
 
-  console.log('[3/7] Discovering projects');
+  const store = new Store(db);
+  config.scanRoots = scanRoots;
+  saveConfig(config);
+
+  // STEP 4 — Import historical terminal history
+  let historyCount = 0;
+  if (!options.skipHistory) {
+    console.log('\n[STEP 4/10] Discovering historical PowerShell history...');
+    try {
+      const history = await new PowerShellHistoryCollector().import();
+      for (const cmd of history.commands) {
+        cmd.command = redactSecrets(cmd.command);
+        const cmdId = 'cmd:hist:' + Buffer.from(cmd.command).toString('base64').slice(0, 32);
+        store.insertCommand(cmd, cmdId);
+        historyCount++;
+      }
+      console.log(`  PSReadLine history entries indexed: ${historyCount}`);
+    } catch (err) {
+      console.log('  History import skipped: ' + String(err));
+    }
+  } else {
+    console.log('\n[STEP 4/10] Historical terminal history import skipped.');
+  }
+
+  // STEP 5 — Discover development projects
+  console.log('\n[STEP 5/10] Discovering development projects...');
   const projects = new Map<string, { path: string; name: string }>();
-  for (const root of roots) {
+  for (const root of scanRoots) {
+    console.log(`  Scanning root: ${root}`);
     for (const repo of discoverGitRepos(root, config.exclusions)) {
-      if (!projects.has(repo.path)) projects.set(repo.path, { path: repo.path, name: repo.name });
+      if (!projects.has(repo.path)) {
+        projects.set(repo.path, { path: repo.path, name: repo.name });
+      }
     }
   }
-  console.log('  Projects discovered: ' + projects.size);
+  console.log(`  Projects discovered: ${projects.size}`);
 
-  console.log('[4/7] Indexing Git repositories');
+  // STEP 6 — Index Git repositories
+  console.log('\n[STEP 6/10] Indexing Git repositories...');
   const git = new GitCliClient();
   let commitsIndexed = 0;
   let branchesIndexed = 0;
-  for (const project of projects.values()) {
-    try {
-      const projectId = store.upsertProject(project.path, project.name, 'scan');
-      const fullName = await git.getRemoteUrl(project.path).catch(() => null) || 'local/' + project.name;
-      const repositoryId = store.upsertRepository(project.path, fullName);
-      const [branches, commits] = await Promise.all([
-        git.getBranches(project.path),
-        git.getCommits(project.path, 50),
-      ]);
-      const now = new Date().toISOString();
-      for (const branch of branches) {
-        store.upsertBranchObservation(repositoryId, branch.name, now);
-        if (!store.hasBranchObservedEvent(repositoryId, branch.name)) {
-          store.insertEvent({
-            type: 'branch_observed', occurredAt: now, projectId, repositoryId,
-            branch: branch.name, commitId: null, prId: null, sessionId: null,
-            source: 'git', association: 'verified', confidence: 1.0,
-          });
+
+  if (env.gitAvailable) {
+    for (const project of projects.values()) {
+      try {
+        const projectId = store.upsertProject(project.path, project.name, 'scan');
+        const remoteUrl = await git.getRemoteUrl(project.path).catch(() => null);
+        const fullName = remoteUrl || 'local/' + project.name;
+        const currentBranch = await git.getCurrentBranch(project.path).catch(() => null);
+        const repositoryId = store.upsertRepository(project.path, fullName, remoteUrl, currentBranch);
+
+        const [branches, commits] = await Promise.all([
+          git.getBranches(project.path).catch(() => []),
+          git.getCommits(project.path, 50).catch(() => []),
+        ]);
+
+        const now = new Date().toISOString();
+        for (const branch of branches) {
+          store.upsertBranchObservation(repositoryId, branch.name, now);
+          if (!store.hasBranchObservedEvent(repositoryId, branch.name)) {
+            store.insertEvent({
+              type: 'branch_observed',
+              occurredAt: now,
+              projectId,
+              repositoryId,
+              branch: branch.name,
+              commitId: branch.commit || null,
+              prId: null,
+              sessionId: null,
+              source: 'git',
+              association: 'verified',
+              confidence: 1.0,
+            });
+          }
+          branchesIndexed++;
         }
+
+        for (const commit of commits) {
+          store.upsertCommit(repositoryId, commit.hash, commit.message, commit.author, commit.authorAt);
+          commitsIndexed++;
+        }
+      } catch (err) {
+        console.log(`  Warning: could not index ${project.name}: ${String(err)}`);
       }
-      for (const commit of commits) {
-        store.upsertCommit(repositoryId, commit.hash, commit.message, commit.author, commit.authorAt);
-        commitsIndexed += 1;
-      }
-      branchesIndexed += branches.length;
-    } catch (error) {
-      console.log('  Warning: could not index ' + project.name + ': ' + String(error));
     }
-  }
-  console.log('  Repositories indexed: ' + projects.size);
-  console.log('  Commits indexed: ' + commitsIndexed);
-  console.log('  Branches discovered: ' + branchesIndexed);
-
-  console.log('[5/7] Checking GitHub authentication');
-  let githubAvailable = false;
-  try {
-    const { execFile } = await import('child_process');
-    const { promisify } = await import('util');
-    await promisify(execFile)('gh', ['auth', 'status']);
-    githubAvailable = true;
-    console.log('  GitHub CLI authenticated.');
-  } catch {
-    console.log('  GitHub CLI authentication is unavailable. Local discovery continues.');
-    console.log('  Install GitHub CLI and authenticate with: gh auth login');
+    console.log(`  Repositories indexed: ${projects.size}`);
+    console.log(`  Commits indexed:      ${commitsIndexed}`);
+    console.log(`  Branches discovered:  ${branchesIndexed}`);
+  } else {
+    console.log('  Git is not installed or not in PATH. Skipping Git indexing.');
   }
 
-  console.log('[6/7] Discovering pull requests');
-  let prsIndexed = 0;
-  if (githubAvailable) {
+  // STEP 7 — Connect GitHub
+  console.log('\n[STEP 7/10] Connecting GitHub...');
+  let prsDiscovered = 0;
+  let reviewsSynced = 0;
+  let checksSynced = 0;
+
+  if (!options.skipGithub && env.ghAvailable && env.ghAuthenticated) {
     try {
-      const prs = await new GhCliGitHubClient().listPRsAcrossRepositories('all', 100);
-      for (const pr of prs) {
-        store.upsertPullRequest(pr);
-        prsIndexed += 1;
-      }
-    } catch {
-      console.log('  Pull request synchronization failed; previously stored data was preserved.');
+      const ghClient = new GhCliGitHubClient();
+      const syncRes = await syncGitHub(ghClient, store, { state: 'all', limit: 100 });
+      prsDiscovered = syncRes.prsDiscovered;
+      reviewsSynced = syncRes.reviewsSynced;
+      checksSynced = syncRes.checksSynced;
+      console.log(`  GitHub account:           @${env.ghUser}`);
+      console.log(`  Pull requests discovered: ${prsDiscovered}`);
+      console.log(`  Reviews synchronized:     ${reviewsSynced}`);
+      console.log(`  CI checks synchronized:   ${checksSynced}`);
+    } catch (err) {
+      console.log('  Warning: GitHub synchronization encountered errors: ' + String(err));
+    }
+  } else if (!env.ghAvailable) {
+    console.log('  GitHub CLI (gh) is not installed. PR synchronization skipped.');
+    console.log('  To connect GitHub later, install gh from https://cli.github.com and run `gh auth login`.');
+  } else if (!env.ghAuthenticated) {
+    console.log('  GitHub CLI is not authenticated. PR synchronization skipped.');
+    console.log('  Authenticate with `gh auth login`, then run `dejavu sync --github`.');
+  } else {
+    console.log('  GitHub synchronization skipped by request.');
+  }
+
+  // STEP 8 — Configure ongoing tracking
+  console.log('\n[STEP 8/10] Configuring continuous tracking...');
+  let trackingStatus = 'DISABLED';
+  if (enableShell) {
+    try {
+      const res = enableShellIntegration();
+      console.log(`  PowerShell tracking module installed at: ${res.modulePath}`);
+      console.log(`  Profiles configured: ${res.changed.length > 0 ? res.changed.join(', ') : 'none needed'}`);
+      trackingStatus = 'ENABLED';
+    } catch (err) {
+      console.log('  Failed to enable shell integration: ' + String(err));
+    }
+  } else {
+    const current = getShellStatus();
+    trackingStatus = current.isEnabled ? (current.isPaused ? 'PAUSED' : 'ENABLED') : 'DISABLED';
+    console.log(`  PowerShell tracking is currently: ${trackingStatus}`);
+    console.log('  You can enable continuous tracking anytime with `dejavu shell enable`.');
+  }
+
+  // STEP 9 — Build the initial developer activity index
+  console.log('\n[STEP 9/10] Building developer activity index...');
+  try {
+    const ingestion = new JsonlEventIngestion();
+    const ingestRes = ingestion.ingest(store);
+    if (ingestRes.commandsIngested > 0) {
+      console.log(`  Ingested ${ingestRes.commandsIngested} prospective commands from current spool.`);
+    }
+  } catch {
+    // Continue
+  }
+  console.log('  Activity index synchronized.');
+
+  // STEP 10 — Final initialization report
+  console.log('\n======================================================');
+  console.log('DEJAVU INITIALIZATION COMPLETE');
+  console.log('======================================================');
+  console.log('\nSYSTEM');
+  console.log(`  Platform:                  ${env.os} (${env.osRelease})`);
+  console.log(`  PowerShell:                ${env.powershell.version || 'unknown'}`);
+  console.log(`  Database:                  Initialized`);
+
+  console.log('\nDEVELOPER HISTORY');
+  console.log(`  Projects discovered:       ${store.count('projects')}`);
+  console.log(`  Git repositories:          ${store.count('repositories')}`);
+  console.log(`  Commits indexed:           ${store.count('commits')}`);
+  console.log(`  Branches discovered:       ${store.count('branch_observations')}`);
+  console.log(`  Terminal history entries:  ${store.count('terminal_commands')}`);
+
+  console.log('\nGITHUB');
+  console.log(`  Account:                   ${env.ghUser ? '@' + env.ghUser : 'Not connected'}`);
+  console.log(`  Pull requests discovered:  ${store.count('pull_requests')}`);
+  console.log(`  Reviews synchronized:      ${store.count('reviews')}`);
+  console.log(`  Checks synchronized:       ${store.count('check_runs')}`);
+
+  console.log('\nCONTINUOUS TRACKING');
+  console.log(`  PowerShell integration:    ${trackingStatus}`);
+  console.log(`  File monitoring:           AVAILABLE (use \`dejavu sync\`)`);
+
+  console.log('\nDATABASE');
+  console.log(`  Location:                  ${env.databasePath}`);
+  console.log('\nEverything is ready.');
+  console.log('Run `dejavu` to open your dashboard.\n');
+
+  db.close();
+
+  if (isInteractive) {
+    const openNow = await promptUser('Launch interactive dashboard now? [Y/n]: ', 'y');
+    if (openNow.toLowerCase() !== 'n') {
+      startDashboard();
     }
   }
-  console.log('  Pull requests discovered: ' + prsIndexed);
-
-  console.log('[7/7] Initializing local database');
-  console.log('  Database ready with activity index.');
-
-  console.log('');
-  console.log('INITIALIZATION COMPLETE');
-  console.log('Projects discovered:       ' + store.count('projects'));
-  console.log('Repositories indexed:      ' + store.count('repositories'));
-  console.log('Commits indexed:           ' + store.count('commits'));
-  console.log('Branches discovered:       ' + store.count('branch_observations'));
-  console.log('Pull requests discovered:  ' + store.count('pull_requests'));
-
-  console.log('');
-  console.log('Run `dejavu` to open your dashboard.');
-  db.close();
 }
 
 export function registerInitCommand(program: Command): void {
-  program.command('init').description('Run onboarding and historical discovery.').action(async () => {
-    await runInit();
-  });
+  program
+    .command('init')
+    .description('Run complete onboarding, historical discovery, and continuous tracking setup.')
+    .option('--non-interactive', 'Run without interactive prompts using safe defaults.')
+    .option('--scan-root <paths...>', 'Specify development roots to scan for projects.')
+    .option('--skip-github', 'Skip GitHub pull request and check synchronization.')
+    .option('--skip-shell', 'Do not install PowerShell continuous tracking module.')
+    .option('--skip-history', 'Skip importing historical PSReadLine command history.')
+    .option('--enable-shell', 'Explicitly enable PowerShell continuous tracking.')
+    .action(async (options: InitOptions) => {
+      await runInit(options);
+    });
 }
