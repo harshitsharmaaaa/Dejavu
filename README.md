@@ -6,6 +6,48 @@ It continuously tracks and correlates *what you worked on*, *where you worked*, 
 
 ---
 
+## See Dejavu in Action
+
+Dejavu is a full-screen terminal workspace for understanding your local development history, repositories, pull requests, and activity signals.
+
+### Dashboard
+
+The overview brings repository and Git metrics, tracking state, and recent activity into one screen.
+
+![Dejavu Dashboard](docs/images/dashboard.png)
+
+### Repository Overview
+
+Browse discovered repositories, current branches, recent activity, commit counts, and indexing status.
+
+![Dejavu Repository Overview](docs/images/repository-overview.png)
+
+### Pull Requests and CI
+
+Review pull-request state, review status, CI checks, and update recency across repositories.
+
+![Dejavu Pull Requests](docs/images/pull-requests.png)
+
+### Activity Timeline
+
+Trace terminal, Git, GitHub, and file activity chronologically from the local activity index.
+
+![Dejavu Activity Timeline](docs/images/activity-timeline.png)
+
+### Detailed View
+
+Inspect an individual pull request with its repository, review, checks, branches, URL, and synchronization details.
+
+![Dejavu Detailed View](docs/images/repository-details.png)
+
+### Local-First Diagnostics
+
+The read-only diagnostics view makes storage, tracking, synchronization, and data-integrity state easy to verify.
+
+![Dejavu Diagnostics](docs/images/diagnostics.png)
+
+---
+
 ## 🚀 Quick Start Walkthrough
 
 ```powershell
