@@ -53,6 +53,26 @@ function fullNameFromApiUrl(url: string): string {
   return index === -1 ? url : url.slice(index + marker.length);
 }
 
+async function retryWithBackoff<T>(fn: () => Promise<T>, maxRetries = 2, baseDelayMs = 150): Promise<T> {
+  let attempt = 0;
+  while (true) {
+    try {
+      return await fn();
+    } catch (error) {
+      attempt++;
+      const msg = String(error).toLowerCase();
+      const isRateLimit = msg.includes('rate limit') || msg.includes('403');
+      const isTransient = msg.includes('timeout') || msg.includes('connection') || msg.includes('500') || msg.includes('502') || msg.includes('503');
+
+      if (attempt > maxRetries || (!isRateLimit && !isTransient)) {
+        throw error;
+      }
+      const delay = baseDelayMs * Math.pow(2, attempt - 1);
+      await new Promise((resolve) => setTimeout(resolve, delay));
+    }
+  }
+}
+
 export class GhCliGitHubClient implements GitHubClient {
   async listPRs(options: ListPRsOptions): Promise<PullRequest[]> {
     const state = options.state || 'open';
@@ -66,9 +86,17 @@ export class GhCliGitHubClient implements GitHubClient {
       'number,title,state,author,headRefName,baseRefName,createdAt,updatedAt,closedAt,mergedAt,reviewDecision,url',
     ];
     try {
-      const { stdout } = (await execFileAsync('gh', args)) as { stdout: string };
+      const { stdout } = await retryWithBackoff(async () =>
+        (await execFileAsync('gh', args)) as { stdout: string; stderr: string },
+      );
       const records = JSON.parse(stdout) as GhPrRecord[];
-      return records.map((record) => this.fromGhPrRecord(record, options.repositoryFullName as string));
+      const prs = records.map((record) => this.fromGhPrRecord(record, options.repositoryFullName as string));
+
+      // Enrich with reviews and checks
+      for (const pr of prs) {
+        await this.enrichPR(pr, options.repositoryFullName);
+      }
+      return prs;
     } catch (error) {
       throw new GitHubError('Failed to list pull requests via GitHub CLI: ' + String(error));
     }
@@ -79,20 +107,29 @@ export class GhCliGitHubClient implements GitHubClient {
     const query = 'is:pr author:@me' + stateFilter;
     const prs: PullRequest[] = [];
     const pages = Math.max(1, Math.ceil(limit / 100));
+
     for (let page = 1; page <= pages; page += 1) {
       const endpoint = 'search/issues?q=' + encodeURIComponent(query) + '&per_page=100&page=' + page;
       let items: GhSearchIssue[];
       try {
-        const { stdout } = (await execFileAsync('gh', ['api', endpoint])) as { stdout: string };
+        const { stdout } = await retryWithBackoff(async () =>
+          (await execFileAsync('gh', ['api', endpoint])) as { stdout: string; stderr: string },
+        );
         items = (JSON.parse(stdout) as { items?: GhSearchIssue[] }).items || [];
       } catch (error) {
         throw new GitHubError('GitHub search failed: ' + String(error));
       }
       if (items.length === 0) break;
+
       for (const item of items) {
         const fullName = fullNameFromApiUrl(item.repository_url || '');
         const detail = await this.fetchPullDetail(fullName, item.number);
-        prs.push(detail ? this.fromSearchAndDetail(item, fullName, detail) : this.fromSearch(item, fullName));
+        const pr = detail ? this.fromSearchAndDetail(item, fullName, detail) : this.fromSearch(item, fullName);
+
+        // Fetch checks and reviews for the PR
+        await this.enrichPR(pr, fullName, detail?.head?.sha);
+        prs.push(pr);
+
         if (prs.length >= limit) return prs;
       }
     }
@@ -102,14 +139,189 @@ export class GhCliGitHubClient implements GitHubClient {
   async getPR(number: number, repositoryFullName: string): Promise<PullRequest> {
     const detail = await this.fetchPullDetail(repositoryFullName, number);
     if (!detail) throw new GitHubError('Pull request #' + number + ' not found in ' + repositoryFullName);
-    return this.fromDetail(detail, repositoryFullName);
+    const pr = this.fromDetail(detail, repositoryFullName);
+    await this.enrichPR(pr, repositoryFullName, detail.head?.sha);
+    return pr;
+  }
+
+  async getReviews(number: number, repositoryFullName: string): Promise<Review[]> {
+    const pullRequestId = repositoryFullName + ':' + number;
+    try {
+      const { stdout } = await retryWithBackoff(async () =>
+        (await execFileAsync('gh', [
+          'api', 'repos/' + repositoryFullName + '/pulls/' + number + '/reviews',
+        ])) as { stdout: string; stderr: string },
+      );
+      const items = JSON.parse(stdout) as Array<{
+        id: number;
+        user?: { login: string };
+        state: string;
+        submitted_at: string | null;
+        commit_id?: string | null;
+        body?: string | null;
+      }>;
+      return items.map((item) => ({
+        id: String(item.id),
+        pullRequestId,
+        author: item.user?.login || null,
+        state: item.state,
+        submittedAt: item.submitted_at,
+        commitSha: item.commit_id || null,
+        body: item.body || null,
+      }));
+    } catch {
+      return [];
+    }
+  }
+
+  async getCheckRuns(number: number, repositoryFullName: string, headSha?: string | null): Promise<CheckRun[]> {
+    const pullRequestId = repositoryFullName + ':' + number;
+    const checks: CheckRun[] = [];
+
+    // Method 1: Try gh pr checks which handles both GitHub Actions check runs and legacy commit statuses
+    try {
+      const { stdout } = await retryWithBackoff(async () =>
+        (await execFileAsync('gh', [
+          'pr', 'checks', String(number), '--repo', repositoryFullName, '--json', 'name,state,bucket,startedAt,completedAt,link',
+        ])) as { stdout: string; stderr: string },
+      );
+      const parsed = JSON.parse(stdout) as Array<{
+        name: string;
+        state: string;
+        bucket: string;
+        startedAt?: string | null;
+        completedAt?: string | null;
+        link?: string | null;
+      }>;
+      for (const item of parsed) {
+        let status = 'completed';
+        let conclusion: string | null = 'success';
+        const bucket = (item.bucket || '').toLowerCase();
+        const state = (item.state || '').toLowerCase();
+
+        if (bucket === 'fail' || state === 'failure' || state === 'error') {
+          conclusion = 'failure';
+        } else if (bucket === 'pending' || state === 'pending' || state === 'in_progress') {
+          status = 'in_progress';
+          conclusion = null;
+        } else if (state === 'cancelled') {
+          conclusion = 'cancelled';
+        } else if (state === 'skipped') {
+          conclusion = 'skipped';
+        } else if (bucket === 'pass' || state === 'success') {
+          conclusion = 'success';
+        }
+
+        checks.push({
+          id: pullRequestId + ':' + item.name,
+          pullRequestId,
+          name: item.name,
+          status,
+          conclusion,
+          startedAt: item.startedAt || null,
+          completedAt: item.completedAt || null,
+          url: item.link || null,
+        });
+      }
+      if (checks.length > 0) return checks;
+    } catch {
+      // Fallback to API check-runs if gh pr checks failed
+    }
+
+    // Method 2: If headSha is provided, call commit check-runs API
+    if (headSha) {
+      try {
+        const { stdout } = await retryWithBackoff(async () =>
+          (await execFileAsync('gh', [
+            'api', 'repos/' + repositoryFullName + '/commits/' + headSha + '/check-runs',
+          ])) as { stdout: string; stderr: string },
+        );
+        const parsed = JSON.parse(stdout) as {
+          check_runs?: Array<{
+            id: number;
+            name: string;
+            status: string;
+            conclusion: string | null;
+            started_at: string | null;
+            completed_at: string | null;
+            html_url?: string | null;
+          }>;
+        };
+        for (const run of parsed.check_runs || []) {
+          checks.push({
+            id: String(run.id),
+            pullRequestId,
+            name: run.name,
+            status: run.status,
+            conclusion: run.conclusion,
+            startedAt: run.started_at,
+            completedAt: run.completed_at,
+            url: run.html_url || null,
+          });
+        }
+      } catch {
+        // Fallback gracefully
+      }
+    }
+
+    return checks;
+  }
+
+  private async enrichPR(pr: PullRequest, repositoryFullName: string, headSha?: string | null): Promise<void> {
+    try {
+      const [reviews, checkRuns] = await Promise.all([
+        this.getReviews(pr.number, repositoryFullName),
+        this.getCheckRuns(pr.number, repositoryFullName, headSha || pr.headSha),
+      ]);
+
+      let failed = 0;
+      let pending = 0;
+      for (const check of checkRuns) {
+        const conc = (check.conclusion || '').toLowerCase();
+        const stat = (check.status || '').toLowerCase();
+        if (['failure', 'cancelled', 'timed_out', 'action_required'].includes(conc)) {
+          failed++;
+        } else if (['queued', 'in_progress'].includes(stat) || (!check.conclusion && stat !== 'completed')) {
+          pending++;
+        }
+      }
+      pr.failedChecks = failed;
+      pr.pendingChecks = pending;
+
+      if (!pr.reviewDecision && reviews.length > 0) {
+        // Derive review decision from latest reviews
+        const latestByAuthor = new Map<string, string>();
+        for (const r of reviews) {
+          if (r.author && r.state && r.state !== 'COMMENTED') {
+            latestByAuthor.set(r.author, r.state.toUpperCase());
+          }
+        }
+        let hasChangesRequested = false;
+        let hasApproval = false;
+        for (const state of latestByAuthor.values()) {
+          if (state === 'CHANGES_REQUESTED') hasChangesRequested = true;
+          if (state === 'APPROVED') hasApproval = true;
+        }
+        if (hasChangesRequested) {
+          pr.reviewDecision = 'CHANGES_REQUESTED';
+        } else if (hasApproval) {
+          pr.reviewDecision = 'APPROVED';
+        } else if (pr.state === 'open') {
+          pr.reviewDecision = 'REVIEW_REQUIRED';
+        }
+      }
+    } catch {
+      // Do not fail PR retrieval if review/check enrichment fails
+    }
   }
 
   private async fetchPullDetail(repositoryFullName: string, number: number): Promise<GhPullDetail | null> {
     try {
-      const { stdout } = (await execFileAsync('gh', [
-        'api', 'repos/' + repositoryFullName + '/pulls/' + number,
-      ])) as { stdout: string };
+      const { stdout } = await retryWithBackoff(async () =>
+        (await execFileAsync('gh', [
+          'api', 'repos/' + repositoryFullName + '/pulls/' + number,
+        ])) as { stdout: string; stderr: string },
+      );
       return JSON.parse(stdout) as GhPullDetail;
     } catch {
       return null;
@@ -168,6 +380,7 @@ export class GhCliGitHubClient implements GitHubClient {
       closedAt: detail.closed_at,
       sourceBranch: detail.head?.ref || null,
       targetBranch: detail.base?.ref || null,
+      headSha: detail.head?.sha || null,
       author: detail.user?.login || base.author,
       url: detail.html_url || base.url,
     };
@@ -183,6 +396,7 @@ export class GhCliGitHubClient implements GitHubClient {
       author: detail.user?.login || null,
       sourceBranch: detail.head?.ref || null,
       targetBranch: detail.base?.ref || null,
+      headSha: detail.head?.sha || null,
       url: detail.html_url,
       createdAt: detail.created_at,
       updatedAt: detail.updated_at,

@@ -29,8 +29,9 @@ export function registerGitCommand(program: Command): void {
           console.log('No branches discovered. Run `dejavu init` first.');
           return;
         }
+        console.log('BRANCH\t\t\tLAST SEEN');
         for (const branch of branches) {
-          console.log(String(branch.branch) + '\tlast seen ' + String(branch.last_seen_at));
+          console.log(String(branch.branch).padEnd(24) + 'last seen ' + String(branch.last_seen_at));
         }
       });
     });
@@ -39,19 +40,32 @@ export function registerGitCommand(program: Command): void {
     .command('commits')
     .description('Show indexed commits.')
     .option('--last <days>', 'Show commits from the last N days.', (value: string) => parseInt(value, 10))
-    .action(async (options: { last?: number }) => {
+    .option('--project <name>', 'Filter commits by project name or path.')
+    .action(async (options: { last?: number; project?: string }) => {
       withStore((store) => {
-        let commits = store.listCommits(undefined, 100);
+        let repoId: string | undefined = undefined;
+        if (options.project) {
+          const needle = options.project.toLowerCase();
+          const proj = store.listProjects().find((p) => p.name.toLowerCase() === needle || p.path.toLowerCase().includes(needle));
+          if (proj) {
+            const repo = store.findRepositoryForPath(proj.path);
+            if (repo) repoId = repo.id;
+          }
+        }
+
+        let commits = store.listCommits(repoId, 100);
         if (options.last && Number.isFinite(options.last)) {
           const cutoff = new Date(Date.now() - options.last * 86400000).toISOString();
           commits = commits.filter((commit) => String(commit.committed_at) >= cutoff);
         }
         if (commits.length === 0) {
-          console.log('No commits indexed. Run `dejavu init` first.');
+          console.log('No commits found matching criteria. Run `dejavu init` or `dejavu sync`.');
           return;
         }
+        console.log('COMMIT\t\tDATE\t\t\tMESSAGE');
         for (const commit of commits) {
-          console.log(String(commit.hash).slice(0, 12) + '\t' + String(commit.message) + '\t' + formatLocalTimestamp(new Date(String(commit.committed_at))));
+          const dt = formatLocalTimestamp(new Date(String(commit.committed_at)));
+          console.log(String(commit.hash).slice(0, 10) + '\t' + dt + '\t' + String(commit.message));
         }
       });
     });
@@ -67,8 +81,10 @@ export function registerGitCommand(program: Command): void {
           console.log('No Git activity recorded. Run `dejavu init` first.');
           return;
         }
+        console.log('TIME\t\t\tTYPE\t\tBRANCH');
         for (const event of gitEvents) {
-          console.log(String(event.occurred_at) + '\t' + String(event.type) + '\t' + String(event.branch || ''));
+          const when = formatLocalTimestamp(new Date(String(event.occurred_at)));
+          console.log(when + '\t' + String(event.type).padEnd(16) + '\t' + String(event.branch || ''));
         }
       });
     });

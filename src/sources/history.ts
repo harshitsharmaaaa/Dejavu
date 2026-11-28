@@ -1,37 +1,59 @@
 import { existsSync, readFileSync } from 'fs';
 import { join } from 'path';
 import { homedir } from 'os';
+import { createHash } from 'crypto';
 import { RawCommandEvent } from './types.js';
 
-export class PowerShellHistoryCollector {
-  constructor(private historyPath?: string) {}
+export function getPossibleHistoryPaths(): string[] {
+  const appData = process.env.APPDATA || join(homedir(), 'AppData', 'Roaming');
+  const baseDir = join(appData, 'Microsoft', 'Windows', 'PowerShell', 'PSReadLine');
+  return [
+    join(baseDir, 'ConsoleHost_history.txt'),
+    join(baseDir, 'history.txt'),
+  ];
+}
 
-  getHistoryPath(): string {
-    if (this.historyPath) return this.historyPath;
-    const appData = process.env.APPDATA || join(homedir(), 'AppData', 'Roaming');
-    return join(appData, 'Microsoft', 'Windows', 'PowerShell', 'PSReadLine', 'history.txt');
+function hashCommand(cmd: string): string {
+  return createHash('sha256').update(cmd).digest('hex').slice(0, 16);
+}
+
+export class PowerShellHistoryCollector {
+  constructor(private customHistoryPath?: string) {}
+
+  getHistoryPaths(): string[] {
+    if (this.customHistoryPath) return [this.customHistoryPath];
+    return getPossibleHistoryPaths();
   }
 
   async import(): Promise<{ commands: RawCommandEvent[]; source: string }> {
-    const path = this.getHistoryPath();
-    if (!existsSync(path)) {
-      return { commands: [], source: 'psreadline' };
-    }
-    const content = readFileSync(path, 'utf-8');
+    const paths = this.getHistoryPaths();
+    const seenCommands = new Set<string>();
     const commands: RawCommandEvent[] = [];
-    for (const line of content.split(/\r?\n/)) {
-      const trimmed = line.trim();
-      if (!trimmed || trimmed.startsWith('#')) continue;
-      const executedAt = new Date().toISOString();
-      commands.push({
-        command: trimmed,
-        cwd: null,
-        executedAt,
-        exitStatus: null,
-        sessionId: null,
-        source: 'historical',
-      });
+
+    for (const filePath of paths) {
+      if (!existsSync(filePath)) continue;
+      try {
+        const content = readFileSync(filePath, 'utf-8');
+        for (const line of content.split(/\r?\n/)) {
+          const trimmed = line.trim();
+          if (!trimmed || trimmed.startsWith('#')) continue;
+          if (seenCommands.has(trimmed)) continue;
+          seenCommands.add(trimmed);
+
+          commands.push({
+            command: trimmed,
+            cwd: null,
+            executedAt: new Date().toISOString(),
+            exitStatus: null,
+            sessionId: 'historical',
+            source: 'historical',
+          });
+        }
+      } catch {
+        // Skip unreadable files gracefully
+      }
     }
+
     return { commands, source: 'psreadline' };
   }
 }

@@ -9,6 +9,7 @@ export interface PullRequest {
   author: string | null;
   sourceBranch: string | null;
   targetBranch: string | null;
+  headSha?: string | null;
   url: string | null;
   createdAt: string | null;
   updatedAt: string | null;
@@ -17,24 +18,28 @@ export interface PullRequest {
   reviewDecision: string | null;
   failedChecks: number;
   pendingChecks: number;
+  lastSyncAt?: string | null;
 }
 
 export interface Review {
   id: string;
   pullRequestId: string;
   author: string | null;
-  state: string;
+  state: string; // APPROVED, CHANGES_REQUESTED, COMMENTED, DISMISSED, PENDING
   submittedAt: string | null;
+  commitSha?: string | null;
+  body?: string | null;
 }
 
 export interface CheckRun {
   id: string;
   pullRequestId: string;
   name: string | null;
-  status: string | null;
-  conclusion: string | null;
+  status: string | null; // queued, in_progress, completed
+  conclusion: string | null; // success, failure, cancelled, timed_out, neutral, skipped, action_required
   startedAt: string | null;
   completedAt: string | null;
+  url?: string | null;
 }
 
 export interface ListPRsOptions {
@@ -46,5 +51,8 @@ export interface ListPRsOptions {
 
 export interface GitHubClient {
   listPRs(options: ListPRsOptions): Promise<PullRequest[]>;
+  listPRsAcrossRepositories(state?: 'open' | 'closed' | 'merged' | 'all', limit?: number): Promise<PullRequest[]>;
   getPR(number: number, repositoryFullName: string): Promise<PullRequest>;
+  getReviews(number: number, repositoryFullName: string): Promise<Review[]>;
+  getCheckRuns(number: number, repositoryFullName: string, headSha?: string | null): Promise<CheckRun[]>;
 }

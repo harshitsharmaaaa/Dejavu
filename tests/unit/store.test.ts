@@ -58,6 +58,10 @@ describe('Store persistence', () => {
   it('runs migrations idempotently', () => {
     runMigrations(db);
     const rows = db.prepare('SELECT name FROM _migrations').all() as Array<{ name: string }>;
-    expect(rows.length).toBe(1);
+    expect(rows.length).toBeGreaterThanOrEqual(1);
+    const countBefore = rows.length;
+    runMigrations(db);
+    const rowsAfter = db.prepare('SELECT name FROM _migrations').all() as Array<{ name: string }>;
+    expect(rowsAfter.length).toBe(countBefore);
   });
 });

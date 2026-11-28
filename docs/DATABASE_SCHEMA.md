@@ -1,79 +1,78 @@
-# DEJAVU Database Schema
+# DEJAVU Database Schema (v0.2.0)
 
-- **Engine:** SQLite via `better-sqlite3` (primary driver; v13 requires Node.js >= 22).
-- **Fallback (evaluated):** Node.js built-in `node:sqlite` (available Node >= 22) - considered as a no-native-module fallback; validation required before adoption (see `docs/ARCHITECTURE.md` storage decision).
-- **Location:** platform app-data directory (Windows: `%APPDATA%\dejavu\data\dejavu.db`).
-- **Migrations:** numbered SQL files + `_migrations` journal table.
+- **Engine:** SQLite via `better-sqlite3` (v13, requires Node.js >= 22).
+- **Location:** Platform app-data directory (Windows: `%APPDATA%\dejavu\data\dejavu.db`).
+- **Migrations:** Numbered SQL migrations with `_migrations` journal table and compiled embedded definitions.
 
 ## Tables
 
 ### `projects`
-| Column | Type | Constraints |
-|---|---|---|
-| `id` | TEXT | PK |
-| `path` | TEXT | NOT NULL, UNIQUE |
-| `name` | TEXT | NOT NULL |
-| `created_at` | TEXT | NOT NULL (UTC ISO-8601) |
-| `last_activity_at` | TEXT | NULL |
-| `created_by_scan` | TEXT | NOT NULL DEFAULT 'user' (`user`/`scan`/`inferred`) |
+| Column | Type | Constraints | Description |
+|---|---|---|---|
+| `id` | TEXT | PRIMARY KEY | Unique project identifier (`proj_...`) |
+| `path` | TEXT | NOT NULL, UNIQUE | Absolute filesystem path |
+| `name` | TEXT | NOT NULL | Project display name |
+| `created_at` | TEXT | NOT NULL | UTC ISO-8601 |
+| `last_activity_at` | TEXT | NULL | Timestamp of most recent activity |
+| `created_by_scan` | TEXT | NOT NULL DEFAULT 'user' | `'user'`, `'scan'`, or `'inferred'` |
 
 ### `repositories`
-| Column | Type | Constraints |
-|---|---|---|
-| `id` | TEXT | PK |
-| `full_name` | TEXT | NOT NULL |
-| `local_path` | TEXT | NOT NULL, UNIQUE |
-| `remote_url` | TEXT | NULL |
-| `default_branch` | TEXT | NULL |
-| `is_private` | INTEGER | NOT NULL DEFAULT 0 |
-| `created_at` | TEXT | NOT NULL |
-| `updated_at` | TEXT | NOT NULL |
+| Column | Type | Constraints | Description |
+|---|---|---|---|
+| `id` | TEXT | PRIMARY KEY | Unique repository identifier (`repo_...`) |
+| `full_name` | TEXT | NOT NULL | Repository name (`owner/repo` or `local/name`) |
+| `local_path` | TEXT | NOT NULL, UNIQUE | Local filesystem path |
+| `remote_url` | TEXT | NULL | Git remote origin URL |
+| `default_branch` | TEXT | NULL | Default or current branch |
+| `is_private` | INTEGER | NOT NULL DEFAULT 0 | 1 for private repository, 0 for public |
+| `created_at` | TEXT | NOT NULL | UTC ISO-8601 |
+| `updated_at` | TEXT | NOT NULL | UTC ISO-8601 |
 
 ### `sessions`
-| Column | Type | Constraints |
-|---|---|---|
-| `id` | TEXT | PK |
-| `shell` | TEXT | NOT NULL (`powershell`, `pwsh`, `other`) |
-| `started_at` | TEXT | NOT NULL |
-| `ended_at` | TEXT | NULL |
-| `command_count` | INTEGER | NOT NULL DEFAULT 0 |
+| Column | Type | Constraints | Description |
+|---|---|---|---|
+| `id` | TEXT | PRIMARY KEY | Unique session identifier (`<PID>-<time>-<rand>`) |
+| `shell` | TEXT | NOT NULL | Shell executable (`pwsh`, `powershell`) |
+| `started_at` | TEXT | NOT NULL | UTC ISO-8601 |
+| `ended_at` | TEXT | NULL | UTC ISO-8601 when shell exited |
+| `command_count` | INTEGER | NOT NULL DEFAULT 0 | Number of commands executed |
 
 ### `terminal_commands`
-| Column | Type | Constraints |
-|---|---|---|
-| `id` | TEXT | PK |
-| `session_id` | TEXT | NOT NULL, FK -> `sessions(id)` |
-| `command` | TEXT | NOT NULL |
-| `cwd` | TEXT | NULL |
-| `executed_at` | TEXT | NOT NULL (UTC ISO-8601) |
-| `exit_status` | INTEGER | NULL |
-| `source` | TEXT | NOT NULL (`historical`/`prospective`) |
-| `redacted` | INTEGER | NOT NULL DEFAULT 0 |
-| `created_at` | TEXT | NOT NULL |
+| Column | Type | Constraints | Description |
+|---|---|---|---|
+| `id` | TEXT | PRIMARY KEY | Unique command identifier (`cmd:...`) |
+| `session_id` | TEXT | NOT NULL, FK -> `sessions(id)` | Associated session |
+| `command` | TEXT | NOT NULL | Redacted command line text |
+| `cwd` | TEXT | NULL | Working directory during execution |
+| `executed_at` | TEXT | NOT NULL | UTC ISO-8601 |
+| `exit_status` | INTEGER | NULL | Command exit code |
+| `source` | TEXT | NOT NULL | `'historical'` or `'prospective'` |
+| `redacted` | INTEGER | NOT NULL DEFAULT 0 | 1 if secrets were redacted |
+| `created_at` | TEXT | NOT NULL | UTC ISO-8601 |
 
 ### `activity_events`
-| Column | Type | Constraints |
-|---|---|---|
-| `id` | TEXT | PK |
-| `type` | TEXT | NOT NULL (e.g. `command`, `branch_switched`, `commit`, `pr_opened`) |
-| `occurred_at` | TEXT | NOT NULL (UTC ISO-8601) |
-| `project_id` | TEXT | NULL, FK -> `projects(id)` |
-| `repository_id` | TEXT | NULL, FK -> `repositories(id)` |
-| `branch` | TEXT | NULL |
-| `commit_id` | TEXT | NULL |
-| `pr_id` | TEXT | NULL |
-| `session_id` | TEXT | NULL |
-| `source` | TEXT | NOT NULL |
-| `association` | TEXT | NOT NULL DEFAULT 'none' (`none`/`verified`/`inferred`) |
-| `confidence` | REAL | NOT NULL DEFAULT 0.0 |
-| `collected_at` | TEXT | NOT NULL |
-| `sync_status` | TEXT | NOT NULL DEFAULT 'fresh' (`fresh`/`stale`/`error`) |
+| Column | Type | Constraints | Description |
+|---|---|---|---|
+| `id` | TEXT | PRIMARY KEY | Unique event identifier (`evt:...`) |
+| `type` | TEXT | NOT NULL | `command`, `branch_observed`, `pr_review`, `pr_checks_failed`, `file_created`, `file_modified`, `file_deleted` |
+| `occurred_at` | TEXT | NOT NULL | UTC ISO-8601 |
+| `project_id` | TEXT | NULL, FK -> `projects(id)` | Resolved project |
+| `repository_id` | TEXT | NULL, FK -> `repositories(id)` | Resolved Git repository |
+| `branch` | TEXT | NULL | Active Git branch name |
+| `commit_id` | TEXT | NULL | Associated commit hash |
+| `pr_id` | TEXT | NULL | Associated pull request number |
+| `session_id` | TEXT | NULL | Associated session ID |
+| `source` | TEXT | NOT NULL | `terminal`, `git`, `github`, `file_system` |
+| `association` | TEXT | NOT NULL DEFAULT 'none' | `'none'`, `'verified'`, `'inferred'` |
+| `confidence` | REAL | NOT NULL DEFAULT 0.0 | Confidence score (0.0 to 1.0) |
+| `collected_at` | TEXT | NOT NULL | UTC ISO-8601 |
+| `sync_status` | TEXT | NOT NULL DEFAULT 'fresh' | `'fresh'`, `'stale'`, `'error'` |
 
 ### `branch_observations`
 | Column | Type | Constraints |
 |---|---|---|
-| `id` | TEXT | PK |
-| `repository_id` | TEXT | NOT NULL, FK |
+| `id` | TEXT | PRIMARY KEY (`<repoId>:<branch>`) |
+| `repository_id` | TEXT | NOT NULL, FK -> `repositories(id)` |
 | `branch` | TEXT | NOT NULL |
 | `first_seen_at` | TEXT | NOT NULL |
 | `last_seen_at` | TEXT | NOT NULL |
@@ -82,8 +81,8 @@
 ### `commits`
 | Column | Type | Constraints |
 |---|---|---|
-| `id` | TEXT | PK (hash) |
-| `repository_id` | TEXT | NOT NULL, FK |
+| `id` | TEXT | PRIMARY KEY (`<repoId>:<hash>`) |
+| `repository_id` | TEXT | NOT NULL, FK -> `repositories(id)` |
 | `hash` | TEXT | NOT NULL |
 | `message` | TEXT | NOT NULL |
 | `author` | TEXT | NULL |
@@ -93,11 +92,11 @@
 ### `pull_requests`
 | Column | Type | Constraints |
 |---|---|---|
-| `id` | TEXT | PK |
-| `repository_id` | TEXT | NOT NULL, FK |
+| `id` | TEXT | PRIMARY KEY (`<repoId>:<number>`) |
+| `repository_id` | TEXT | NOT NULL, FK -> `repositories(id)` |
 | `number` | INTEGER | NOT NULL |
 | `title` | TEXT | NOT NULL |
-| `state` | TEXT | NOT NULL (`open`/`closed`/`merged`) |
+| `state` | TEXT | NOT NULL (`open`, `closed`, `merged`) |
 | `author` | TEXT | NULL |
 | `source_branch` | TEXT | NULL |
 | `target_branch` | TEXT | NULL |
@@ -114,22 +113,55 @@
 Unique constraint: `UNIQUE (repository_id, number)`.
 
 ### `reviews`
-- `id` PK, `pull_request_id` FK -> `pull_requests(id)`, `author` NULL, `state` NOT NULL, `submitted_at` NULL.
+| Column | Type | Constraints |
+|---|---|---|
+| `id` | TEXT | PRIMARY KEY |
+| `pull_request_id` | TEXT | NOT NULL, FK -> `pull_requests(id)` |
+| `author` | TEXT | NULL |
+| `state` | TEXT | NOT NULL (`APPROVED`, `CHANGES_REQUESTED`, `COMMENTED`, `DISMISSED`) |
+| `submitted_at` | TEXT | NULL |
 
 ### `check_runs`
-- `id` PK, `pull_request_id` FK -> `pull_requests(id)`, `name` NULL, `status` NULL, `conclusion` NULL, `started_at` NULL, `completed_at` NULL.
+| Column | Type | Constraints |
+|---|---|---|
+| `id` | TEXT | PRIMARY KEY |
+| `pull_request_id` | TEXT | NOT NULL, FK -> `pull_requests(id)` |
+| `name` | TEXT | NULL |
+| `status` | TEXT | NULL (`queued`, `in_progress`, `completed`) |
+| `conclusion` | TEXT | NULL (`success`, `failure`, `cancelled`, `timed_out`, `neutral`, `skipped`, `action_required`) |
+| `started_at` | TEXT | NULL |
+| `completed_at` | TEXT | NULL |
+
+### `ingestion_checkpoints`
+| Column | Type | Constraints | Description |
+|---|---|---|---|
+| `source` | TEXT | PRIMARY KEY | Checkpoint source identifier (`powershell_jsonl`) |
+| `file_path` | TEXT | NOT NULL | Spool file path |
+| `last_byte_offset` | INTEGER | NOT NULL DEFAULT 0 | Last ingested byte offset |
+| `last_line` | INTEGER | NOT NULL DEFAULT 0 | Ingested line count |
+| `last_event_at` | TEXT | NULL | Timestamp of latest ingested record |
+| `updated_at` | TEXT | NOT NULL | Checkpoint update timestamp |
+
+### `file_events`
+| Column | Type | Constraints | Description |
+|---|---|---|---|
+| `id` | TEXT | PRIMARY KEY | Unique file event ID (`fevt_...`) |
+| `project_id` | TEXT | NULL, FK -> `projects(id)` | Associated project |
+| `path` | TEXT | NOT NULL | Full file path |
+| `event_type` | TEXT | NOT NULL | `file_created`, `file_modified`, `file_deleted` |
+| `occurred_at` | TEXT | NOT NULL | UTC ISO-8601 |
+| `session_id` | TEXT | NULL | Associated terminal session |
+| `source` | TEXT | NOT NULL DEFAULT 'file_system' | Event source |
 
 ### `sync_metadata`
-- `key` PK, `value` NOT NULL, `updated_at` NOT NULL - last successful sync timestamps per repo/PR.
+| Column | Type | Constraints | Description |
+|---|---|---|---|
+| `key` | TEXT | PRIMARY KEY | Metadata key (`github_last_sync`) |
+| `value` | TEXT | NOT NULL | Metadata value |
+| `updated_at` | TEXT | NOT NULL | Last updated timestamp |
 
 ### `user_config`
-- `key` PK, `value` NOT NULL - scan roots, exclusions, retention, tracking toggles.
-
-## Relationships
-- `repositories` 1-N `commits` / `branch_observations` / `pull_requests` / `activity_events`.
-- `pull_requests` 1-N `reviews`, `check_runs`.
-- `sessions` 1-N `terminal_commands`.
-
-## Migration and retention
-- Forward-only numbered migrations with `_migrations` journal.
-- Retention configurable via `user_config` (e.g., command/event retention windows); defaults conservative.
+| Column | Type | Constraints |
+|---|---|---|
+| `key` | TEXT | PRIMARY KEY |
+| `value` | TEXT | NOT NULL |
