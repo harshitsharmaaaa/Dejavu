@@ -9,6 +9,7 @@ import { registerTodayCommand } from './commands/today.js';
 import { registerWeekCommand } from './commands/week.js';
 import { registerSummaryCommand } from './commands/summary.js';
 import { registerSearchCommand } from './commands/search.js';
+import { registerShellCommand } from './commands/shell.js';
 import { registerExportCommand } from './commands/export.js';
 import { registerPurgeCommand } from './commands/purge.js';
 
@@ -24,6 +25,7 @@ export function buildProgram(): Command {
   registerWeekCommand(program);
   registerSummaryCommand(program);
   registerSearchCommand(program);
+  registerShellCommand(program);
   registerExportCommand(program);
   registerPurgeCommand(program);
   return program;
