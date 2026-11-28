@@ -7,19 +7,34 @@ import { runMigrations } from '../../src/core/db/migrations.js';
 import { Store } from '../../src/core/db/store.js';
 import { runInit } from '../../src/cli/commands/init.js';
 import { saveConfig, defaultConfig } from '../../src/core/config/config.js';
+import { getDatabasePath } from '../../src/core/paths/paths.js';
 
 describe('dejavu init onboarding and re-initialization', () => {
   let tempDir: string;
   let fakeRepoDir: string;
+  let originalAppData: string | undefined;
+  let originalUserProfile: string | undefined;
 
   beforeEach(() => {
     tempDir = join(tmpdir(), 'dejavu-init-test-' + Date.now() + '-' + Math.random().toString(36).slice(2));
     fakeRepoDir = join(tempDir, 'repo1');
     mkdirSync(join(fakeRepoDir, '.git'), { recursive: true });
     writeFileSync(join(fakeRepoDir, 'README.md'), '# Repo 1');
+
+    // runInit() uses the real user data directory by default. Redirect it so
+    // generated fixtures can never contaminate the persistent dashboard DB.
+    originalAppData = process.env.APPDATA;
+    originalUserProfile = process.env.USERPROFILE;
+    process.env.APPDATA = tempDir;
+    process.env.USERPROFILE = tempDir;
   });
 
   afterEach(() => {
+    if (originalAppData === undefined) delete process.env.APPDATA;
+    else process.env.APPDATA = originalAppData;
+    if (originalUserProfile === undefined) delete process.env.USERPROFILE;
+    else process.env.USERPROFILE = originalUserProfile;
+
     if (existsSync(tempDir)) {
       try {
         rmSync(tempDir, { recursive: true, force: true, maxRetries: 3 });
@@ -48,6 +63,14 @@ describe('dejavu init onboarding and re-initialization', () => {
       skipHistory: true,
     });
 
-    expect(true).toBe(true);
+    // The test database must be isolated from the user's persistent store.
+    expect(getDatabasePath().startsWith(tempDir)).toBe(true);
+    const db = new Database(getDatabasePath(), { readonly: true });
+    try {
+      const count = db.prepare('SELECT COUNT(*) AS count FROM projects').get() as { count: number };
+      expect(count.count).toBe(1);
+    } finally {
+      db.close();
+    }
   }, 20000);
 });

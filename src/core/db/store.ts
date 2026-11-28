@@ -382,12 +382,19 @@ export class Store {
   }
 
   listPullRequests(state?: string): PullRequest[] {
-    const rows = state && state !== 'all'
-      ? this.db.prepare('SELECT * FROM pull_requests WHERE state = ? ORDER BY updated_at DESC').all(state)
-      : this.db.prepare('SELECT * FROM pull_requests ORDER BY updated_at DESC').all();
+    // Resolve the repository name from the repositories table. The previous
+    // implementation returned the internal repository id as the full name,
+    // which made every PR render as "repo_<uuid>" in the CLI and dashboard.
+    const where = state && state !== 'all' ? ' WHERE pr.state = ?' : '';
+    const rows = this.db.prepare(
+      `SELECT pr.*, r.full_name AS repository_full_name
+         FROM pull_requests pr
+         LEFT JOIN repositories r ON r.id = pr.repository_id${where}
+        ORDER BY pr.updated_at DESC`,
+    ).all(...(state && state !== 'all' ? [state] : []));
     return (rows as Array<Record<string, unknown>>).map((row) => ({
       repositoryId: String(row.repository_id),
-      repositoryFullName: String(row.repository_id),
+      repositoryFullName: String(row.repository_full_name ?? row.repository_id),
       number: Number(row.number),
       title: String(row.title),
       state: row.state as PullRequest['state'],
