@@ -1,5 +1,6 @@
 import { Command } from 'commander';
 import { VERSION } from '../core/version.js';
+import { startDashboard } from '../tui/app.js';
 import { registerInitCommand } from './commands/init.js';
 import { registerProjectsCommand } from './commands/projects.js';
 import { registerGitCommand } from './commands/git.js';
@@ -16,6 +17,7 @@ import { registerPurgeCommand } from './commands/purge.js';
 export function buildProgram(): Command {
   const program = new Command();
   program.name('dejavu').version(VERSION).description('Local-first developer activity intelligence for Windows.');
+
   registerInitCommand(program);
   registerProjectsCommand(program);
   registerGitCommand(program);
@@ -28,10 +30,15 @@ export function buildProgram(): Command {
   registerShellCommand(program);
   registerExportCommand(program);
   registerPurgeCommand(program);
+
   return program;
 }
 
 export async function runCli(argv: string[]): Promise<void> {
+  if (argv.length === 0) {
+    startDashboard();
+    return;
+  }
   const program = buildProgram();
   await program.parseAsync(argv, { from: 'user' });
 }
