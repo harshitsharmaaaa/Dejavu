@@ -1,15 +1,15 @@
 import { Command } from 'commander';
-import { withStore } from './storeHelper.js';
+import { withServices } from '../../services/context.js';
+import { buildProjectContext, buildProjectHistory, resolveProject } from '../../services/projects.js';
 import { formatLocalTimestamp } from '../../core/time/time.js';
 
 export function registerProjectsCommand(program: Command): void {
   program
     .command('projects')
     .description('List discovered projects.')
-    .option('--all', 'Show all projects.')
     .option('--search <query>', 'Filter projects by name.')
-    .action(async (options: { all?: boolean; search?: string }) => {
-      withStore((store) => {
+    .action(async (options: { search?: string }) => {
+      await withServices(async ({ store }) => {
         let rows = store.listProjects();
         if (options.search) {
           const needle = options.search.toLowerCase();
@@ -21,9 +21,7 @@ export function registerProjectsCommand(program: Command): void {
         }
         console.log('PROJECT\tPATH\tLAST ACTIVITY');
         for (const row of rows) {
-          const last = row.last_activity_at
-            ? formatLocalTimestamp(new Date(row.last_activity_at))
-            : 'unknown';
+          const last = row.last_activity_at ? formatLocalTimestamp(new Date(row.last_activity_at)) : 'unknown';
           console.log(row.name + '\t' + row.path + '\t' + last);
         }
       });
@@ -31,25 +29,57 @@ export function registerProjectsCommand(program: Command): void {
 
   program
     .command('project')
-    .description('Show project detail.')
+    .description('Show project context, history, sessions, PRs or timeline.')
     .argument('<name>', 'Project name or path fragment.')
-    .action(async (name: string) => {
-      withStore((store) => {
-        const needle = name.toLowerCase();
-        const project = store.listProjects().find(
-          (row) => row.name.toLowerCase() === needle || row.path.toLowerCase().includes(needle),
-        );
-        if (!project) {
-          console.log('Project not found: ' + name);
+    .option('--history', 'Show project history and milestones.')
+    .option('--sessions', 'Show sessions associated with the project.')
+    .option('--prs', 'Show pull requests associated with the project.')
+    .option('--timeline', 'Show the full project activity timeline.')
+    .action(async (name: string, options: { history?: boolean; sessions?: boolean; prs?: boolean; timeline?: boolean }) => {
+      await withServices(async (context) => {
+        const resolution = resolveProject(context, name);
+        if (!resolution.selected) {
+          console.log(resolution.reason);
+          for (const match of resolution.matches) console.log(`  ${match.name}\t${match.path}`);
           return;
         }
-        console.log('PROJECT: ' + project.name);
-        console.log('Path: ' + project.path);
-        console.log('Last activity: ' + (project.last_activity_at || 'unknown'));
-        const events = store.listEvents({ projectId: project.id, limit: 20 });
-        console.log('Recent activity (' + events.length + ' events):');
-        for (const event of events) {
-          console.log('  ' + String(event.occurred_at) + '  ' + String(event.type) + '  ' + String(event.branch || ''));
+        const project = resolution.selected;
+        const data = buildProjectContext(context, project);
+        console.log(`PROJECT: ${data.identity.name}`);
+        console.log(`Path: ${data.identity.path}`);
+        console.log(`Repository: ${data.identity.repository || 'unavailable'}`);
+        console.log(`Remote: ${data.identity.remoteUrl || 'unavailable'}`);
+        console.log(`Last observed activity: ${data.identity.lastObservedActivity || 'not observed'}`);
+        console.log(`Observed branch: ${data.git.branch || 'not observed'} (${data.git.branchSource})`);
+        console.log(`Working tree: ${data.git.workingTreeStatus}`);
+        console.log(`Sync status: ${data.syncStatus.lastSyncAt || 'never synchronized'}`);
+
+        if (options.history || options.timeline) {
+          const history = buildProjectHistory(context, project);
+          console.log('\nMILESTONES');
+          if (history.milestones.length === 0) console.log('  No artificial milestones created from unavailable data.');
+          else for (const milestone of history.milestones) console.log(`  ${milestone.at}  ${milestone.kind}  ${milestone.label} — ${milestone.detail}`);
+        }
+        if (options.timeline) {
+          const history = buildProjectHistory(context, project);
+          console.log('\nTIMELINE');
+          if (history.timeline.length === 0) console.log('  No observed activity events.');
+          else for (const item of history.timeline) console.log(`  ${item.at}  ${item.type}  ${item.detail} (${item.association}/${item.confidence.toFixed(2)})`);
+        }
+        if (options.sessions) {
+          console.log('\nSESSIONS');
+          if (data.sessions.length === 0) console.log('  No observed sessions.');
+          else for (const session of data.sessions) console.log(`  ${session.id}\t${session.startedAt}\t${session.endedAt || 'active'}\t${session.commands} commands`);
+        }
+        if (options.prs) {
+          console.log('\nASSOCIATED PULL REQUESTS');
+          if (data.prs.length === 0) console.log('  No associated PRs observed.');
+          else for (const pr of data.prs) console.log(`  #${pr.number}\t${pr.state}\t${pr.branch || 'no branch'}\t${pr.title}`);
+        }
+        if (!options.history && !options.sessions && !options.prs && !options.timeline) {
+          console.log('\nRECENT ACTIVITY');
+          if (data.recentActivity.length === 0) console.log('  No observed activity.');
+          else for (const item of data.recentActivity.slice(0, 20)) console.log(`  ${item.at}  ${item.type}  ${item.detail}`);
         }
       });
     });
