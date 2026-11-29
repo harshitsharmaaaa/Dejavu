@@ -16,12 +16,14 @@ export interface TestHarness {
 
 export function createHarness(now = new Date('2026-11-29T12:00:00.000Z')): TestHarness {
   const dir = mkdtempSync(join(tmpdir(), 'dejavu-v03-test-'));
-  const path = join(dir, 'test.db');
-  const db = new Database(path);
+  // In-memory databases avoid per-test WAL/SHM file I/O, which is extremely
+  // slow on hosted Windows runners (antivirus scanning) and caused Vitest
+  // worker RPC timeouts. The temp directory is still used for backup files.
+  const db = new Database(':memory:');
   runMigrations(db);
   const store = new Store(db);
   return {
-    context: { store, db, dbPath: path, now },
+    context: { store, db, dbPath: join(dir, 'test.db'), now },
     db,
     store,
     dir,
