@@ -21,7 +21,12 @@ export interface GitCommitInfo {
 export class GitCliClient {
   async run(args: string[], cwd?: string): Promise<{ stdout: string; stderr: string }> {
     try {
-      const { stdout, stderr } = (await execFileAsync('git', args, cwd ? { cwd } : undefined)) as {
+      const { stdout, stderr } = (await execFileAsync('git', args, {
+        ...(cwd ? { cwd } : {}),
+        timeout: 10_000,
+        maxBuffer: 16 * 1024 * 1024,
+        windowsHide: true,
+      })) as {
         stdout: string;
         stderr: string;
       };

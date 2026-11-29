@@ -58,7 +58,13 @@ export function Timeline({
         </Box>
         <Box flexGrow={1}>
           <Text color={selected ? palette.text : palette.secondary} wrap="truncate-end">
-            {truncate(eventLabel(event.type) + (event.branch ? ' · ' + event.branch : ''), Math.max(12, inner - 32))}
+            {truncate(
+              eventLabel(event.type)
+              + (event.reviewState ? ' · ' + event.reviewState : '')
+              + (event.prNumber ? ' · #' + event.prNumber : '')
+              + (event.branch ? ' · ' + event.branch : ''),
+              Math.max(12, inner - 32),
+            )}
           </Text>
         </Box>
       </Box>,

@@ -272,10 +272,13 @@ export function loadSnapshot(): DashboardSnapshot {
     }));
 
     const events: EventRecord[] = (db.prepare(
-      `SELECT e.*, p.name AS project_name, r.full_name AS repository_name
+      `SELECT e.*, p.name AS project_name, r.full_name AS repository_name,
+              rv.state AS review_state, pr.number AS pr_number
          FROM activity_events e
          LEFT JOIN projects p ON p.id = e.project_id
          LEFT JOIN repositories r ON r.id = e.repository_id
+         LEFT JOIN reviews rv ON e.type = 'pr_review' AND e.id = 'evt:rev:' || rv.id
+         LEFT JOIN pull_requests pr ON pr.id = rv.pull_request_id
         ORDER BY e.occurred_at DESC LIMIT ${LIMITS.events}`,
     ).all() as Row[]).map((row) => ({
       id: text(row.id),
@@ -293,6 +296,8 @@ export function loadSnapshot(): DashboardSnapshot {
       association: text(row.association),
       confidence: number(row.confidence),
       syncStatus: text(row.sync_status),
+      reviewState: nullableText(row.review_state),
+      prNumber: nullableText(row.pr_number),
     }));
 
     const sessions: SessionRecord[] = (store.listSessions(LIMITS.sessions) as Row[]).map((row) => ({

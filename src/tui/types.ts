@@ -110,6 +110,10 @@ export interface EventRecord {
   association: string;
   confidence: number;
   syncStatus: string;
+  /** Review state from the authoritative reviews table (no schema change needed). */
+  reviewState: string | null;
+  /** Pull request number for attributable review/check events. */
+  prNumber: string | null;
 }
 
 export interface SessionRecord {

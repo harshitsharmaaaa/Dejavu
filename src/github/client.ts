@@ -5,6 +5,12 @@ import { CheckRun, GitHubClient, ListPRsOptions, PullRequest, Review } from './t
 
 const execFileAsync = promisify(execFile);
 
+// Bounded output and duration for hosted-machine safety. GitHub search
+// responses for large accounts can exceed Node's 1 MB default buffer.
+const GH_OPTIONS = { maxBuffer: 32 * 1024 * 1024, timeout: 30_000 } as const;
+const ghExec = (args: string[]): Promise<{ stdout: string; stderr: string }> =>
+  execFileAsync('gh', args, GH_OPTIONS) as Promise<{ stdout: string; stderr: string }>;
+
 interface GhPrRecord {
   number: number;
   title: string;
@@ -87,7 +93,7 @@ export class GhCliGitHubClient implements GitHubClient {
     ];
     try {
       const { stdout } = await retryWithBackoff(async () =>
-        (await execFileAsync('gh', args)) as { stdout: string; stderr: string },
+        (await ghExec(args)) as { stdout: string; stderr: string },
       );
       const records = JSON.parse(stdout) as GhPrRecord[];
       const prs = records.map((record) => this.fromGhPrRecord(record, options.repositoryFullName as string));
@@ -113,7 +119,7 @@ export class GhCliGitHubClient implements GitHubClient {
       let items: GhSearchIssue[];
       try {
         const { stdout } = await retryWithBackoff(async () =>
-          (await execFileAsync('gh', ['api', endpoint])) as { stdout: string; stderr: string },
+          (await ghExec(['api', endpoint])) as { stdout: string; stderr: string },
         );
         items = (JSON.parse(stdout) as { items?: GhSearchIssue[] }).items || [];
       } catch (error) {
@@ -126,8 +132,9 @@ export class GhCliGitHubClient implements GitHubClient {
         const detail = await this.fetchPullDetail(fullName, item.number);
         const pr = detail ? this.fromSearchAndDetail(item, fullName, detail) : this.fromSearch(item, fullName);
 
-        // Fetch checks and reviews for the PR
-        await this.enrichPR(pr, fullName, detail?.head?.sha);
+        // Do NOT enrich here. syncGitHub performs review/check retrieval and
+        // persistence; duplicating it during discovery doubled API calls,
+        // slowed sync and increased rate-limit risk.
         prs.push(pr);
 
         if (prs.length >= limit) return prs;
@@ -148,7 +155,7 @@ export class GhCliGitHubClient implements GitHubClient {
     const pullRequestId = repositoryFullName + ':' + number;
     try {
       const { stdout } = await retryWithBackoff(async () =>
-        (await execFileAsync('gh', [
+        (await ghExec([
           'api', 'repos/' + repositoryFullName + '/pulls/' + number + '/reviews',
         ])) as { stdout: string; stderr: string },
       );
@@ -182,7 +189,7 @@ export class GhCliGitHubClient implements GitHubClient {
     // Method 1: Try gh pr checks which handles both GitHub Actions check runs and legacy commit statuses
     try {
       const { stdout } = await retryWithBackoff(async () =>
-        (await execFileAsync('gh', [
+        (await ghExec([
           'pr', 'checks', String(number), '--repo', repositoryFullName, '--json', 'name,state,bucket,startedAt,completedAt,link',
         ])) as { stdout: string; stderr: string },
       );
@@ -234,7 +241,7 @@ export class GhCliGitHubClient implements GitHubClient {
     if (headSha) {
       try {
         const { stdout } = await retryWithBackoff(async () =>
-          (await execFileAsync('gh', [
+          (await ghExec([
             'api', 'repos/' + repositoryFullName + '/commits/' + headSha + '/check-runs',
           ])) as { stdout: string; stderr: string },
         );
@@ -321,7 +328,7 @@ export class GhCliGitHubClient implements GitHubClient {
   private async fetchPullDetail(repositoryFullName: string, number: number): Promise<GhPullDetail | null> {
     try {
       const { stdout } = await retryWithBackoff(async () =>
-        (await execFileAsync('gh', [
+        (await ghExec([
           'api', 'repos/' + repositoryFullName + '/pulls/' + number,
         ])) as { stdout: string; stderr: string },
       );
