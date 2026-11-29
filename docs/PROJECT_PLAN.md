@@ -1,4 +1,6 @@
-# DEJAVU — Project Plan & Milestone Status
+# DEJAVU - Project Plan & Milestone Status
+
+> **v0.3 note:** This roadmap reflects v0.2. The current plan, phase acceptance criteria and audit are in [V0.3_PLAN.md](V0.3_PLAN.md).
 
 ## 1. Product Requirements & Vision
 

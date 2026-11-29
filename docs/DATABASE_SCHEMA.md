@@ -1,4 +1,6 @@
-# DEJAVU Database Schema (v0.2.0)
+# DEJAVU Database Schema
+
+> **v0.3 note:** Migration `003_intelligence` adds `git_status_observations`, `sync_checkpoints`, `check_runs.url`, `check_runs.commit_sha`, `reviews.url`, `reviews.body`, `terminal_commands.timestamp_kind` and additional indexes. FTS5 virtual tables are created when supported. All stored timestamps are canonical UTC. See [DATABASE.md](DATABASE.md).
 
 - **Engine:** SQLite via `better-sqlite3` (v13, requires Node.js >= 22).
 - **Location:** Platform app-data directory (Windows: `%APPDATA%\dejavu\data\dejavu.db`).
