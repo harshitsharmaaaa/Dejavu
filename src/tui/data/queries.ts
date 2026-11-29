@@ -31,6 +31,8 @@ import type {
   SessionRecord,
 } from '../types.js';
 import { checkStatus, reviewStatus } from '../lib/filters.js';
+import { buildAttention as buildAttentionService } from '../../services/attention.js';
+import { parseSearchQuery, unifiedSearch } from '../../services/search.js';
 
 const LIMITS = {
   projects: 200,
@@ -127,42 +129,22 @@ function buildDayBuckets(events: EventRecord[], commits: CommitRecord[]): DayBuc
   return buckets;
 }
 
-function buildAttention(prs: PullRequestRecord[]): AttentionItem[] {
-  const items: AttentionItem[] = [];
-  for (const pr of prs) {
-    if (pr.state !== 'open') continue;
-    const ci: CheckStatus = checkStatus(pr);
-    const review: ReviewStatus = reviewStatus(pr);
-    // A PR can carry more than one signal (for example failed CI and
-    // requested changes). Report each signal separately instead of hiding
-    // one behind another.
-    if (ci === 'failed') {
-      items.push({
-        kind: 'failed-ci', prNumber: pr.number, repositoryName: pr.repositoryName,
-        title: pr.title, detail: `${pr.failedChecks} failed check${pr.failedChecks === 1 ? '' : 's'}`,
-      });
-    }
-    if (review === 'changes') {
-      items.push({
-        kind: 'changes-requested', prNumber: pr.number, repositoryName: pr.repositoryName,
-        title: pr.title, detail: 'Changes requested',
-      });
-    }
-    if (review === 'awaiting') {
-      items.push({
-        kind: 'awaiting-review', prNumber: pr.number, repositoryName: pr.repositoryName,
-        title: pr.title, detail: 'Awaiting review',
-      });
-    }
-    if (ci === 'pending') {
-      items.push({
-        kind: 'pending-ci', prNumber: pr.number, repositoryName: pr.repositoryName,
-        title: pr.title, detail: `${pr.pendingChecks} check${pr.pendingChecks === 1 ? '' : 's'} pending`,
-      });
-    }
-    if (items.length >= 40) break;
-  }
-  return items;
+/**
+ * Attention is computed by the shared service so the CLI, the briefing and
+ * the dashboard apply exactly the same documented priority rules.
+ */
+function attentionForSnapshot(store: Store, db: Db): AttentionItem[] {
+  const report = buildAttentionService({ store, db, dbPath: getDatabasePath(), now: new Date() });
+  return report.items.slice(0, 40).map((item) => ({
+    kind: item.kind,
+    priority: item.priority,
+    prNumber: item.prNumber,
+    repositoryName: item.repository || 'system',
+    title: item.title,
+    detail: item.detail,
+    freshnessLabel: item.freshnessLabel,
+    evidence: item.evidence,
+  }));
 }
 
 /** Load one consistent snapshot of all dashboard data. */
@@ -380,7 +362,7 @@ export function loadSnapshot(): DashboardSnapshot {
         checkRuns: syncedChecks,
       },
       activityByDay: buildDayBuckets(events, commits),
-      attention: buildAttention(prs),
+      attention: attentionForSnapshot(store, db),
       tracking: { isEnabled: shellStatus.isEnabled, isPaused: shellStatus.isPaused },
       github: { lastSyncAt, hasData, isStale, syncedPrs, syncedReviews, syncedChecks },
       health,
@@ -394,117 +376,27 @@ export function loadSnapshot(): DashboardSnapshot {
   }
 }
 
-/** Real search across the SQLite activity store. No fabricated results. */
+/** Unified search delegated to the shared service (CLI and TUI parity). */
 export function searchStore(rawQuery: string, limit = LIMITS.search): SearchResult[] {
   const query = normalizeQuery(rawQuery);
   if (!query) return [];
-  const pattern = '%' + query + '%';
+  const parsed = parseSearchQuery(query.split(/\s+/).filter(Boolean));
+  parsed.limit = Math.min(parsed.limit, limit);
   let db: Db | null = null;
   try {
     db = openDatabase();
     runMigrations(db);
-    const results: SearchResult[] = [];
-
-    for (const row of db.prepare(
-      `SELECT e.id, e.type, e.occurred_at, e.branch, e.pr_id, e.source,
-              p.name AS project_name, r.full_name AS repository_name
-         FROM activity_events e
-         LEFT JOIN projects p ON p.id = e.project_id
-         LEFT JOIN repositories r ON r.id = e.repository_id
-        WHERE LOWER(COALESCE(e.type,'')) LIKE ?
-           OR LOWER(COALESCE(e.branch,'')) LIKE ?
-           OR LOWER(COALESCE(e.source,'')) LIKE ?
-           OR LOWER(COALESCE(e.pr_id,'')) LIKE ?
-           OR LOWER(COALESCE(p.name,'')) LIKE ?
-           OR LOWER(COALESCE(r.full_name,'')) LIKE ?
-        ORDER BY e.occurred_at DESC LIMIT ?`,
-    ).all(pattern, pattern, pattern, pattern, pattern, pattern, limit) as Row[]) {
-      results.push({
-        id: text(row.id),
-        category: 'event',
-        timestamp: nullableText(row.occurred_at),
-        title: text(row.type).replace(/_/g, ' '),
-        subtitle: text(row.repository_name) || text(row.project_name) || text(row.source),
-        context: text(row.branch) || (row.pr_id ? 'PR #' + text(row.pr_id) : text(row.source)),
-        isAdmin: false,
-        projectName: nullableText(row.project_name),
-      });
-    }
-
-    for (const row of db.prepare(
-      `SELECT id, command, cwd, executed_at, source
-         FROM terminal_commands
-        WHERE LOWER(COALESCE(command,'')) LIKE ? OR LOWER(COALESCE(cwd,'')) LIKE ?
-        ORDER BY executed_at DESC LIMIT ?`,
-    ).all(pattern, pattern, limit) as Row[]) {
-      results.push({
-        id: text(row.id),
-        category: 'command',
-        timestamp: nullableText(row.executed_at),
-        title: text(row.command),
-        subtitle: text(row.cwd) || text(row.source),
-        context: text(row.source),
-        isAdmin: isAdminCommand(text(row.command), nullableText(row.cwd)),
-        projectName: null,
-      });
-    }
-
-    for (const row of db.prepare(
-      `SELECT id, number, title, state, repository_id
-         FROM pull_requests
-        WHERE LOWER(COALESCE(title,'')) LIKE ? OR LOWER(CAST(number AS TEXT)) LIKE ?
-        ORDER BY updated_at DESC LIMIT ?`,
-    ).all(pattern, pattern, limit) as Row[]) {
-      results.push({
-        id: text(row.id),
-        category: 'pull-request',
-        timestamp: null,
-        title: text(row.title),
-        subtitle: '#' + text(row.number) + ' · ' + text(row.state),
-        context: text(row.repository_id),
-        isAdmin: false,
-        projectName: null,
-      });
-    }
-
-    for (const row of db.prepare(
-      `SELECT id, name, path FROM projects
-        WHERE LOWER(COALESCE(name,'')) LIKE ? OR LOWER(COALESCE(path,'')) LIKE ?
-        ORDER BY last_activity_at DESC LIMIT ?`,
-    ).all(pattern, pattern, limit) as Row[]) {
-      results.push({
-        id: text(row.id),
-        category: 'project',
-        timestamp: null,
-        title: text(row.name),
-        subtitle: text(row.path),
-        context: isFixturePath(text(row.path)) ? 'test fixture' : 'project',
-        isAdmin: false,
-        projectName: text(row.name),
-      });
-    }
-
-    for (const row of db.prepare(
-      `SELECT c.id, c.hash, c.message, c.committed_at, r.full_name AS repository_name
-         FROM commits c LEFT JOIN repositories r ON r.id = c.repository_id
-        WHERE LOWER(COALESCE(c.message,'')) LIKE ? OR LOWER(COALESCE(c.hash,'')) LIKE ?
-        ORDER BY c.committed_at DESC LIMIT ?`,
-    ).all(pattern, pattern, limit) as Row[]) {
-      results.push({
-        id: text(row.id),
-        category: 'commit',
-        timestamp: nullableText(row.committed_at),
-        title: text(row.message),
-        subtitle: text(row.repository_name),
-        context: text(row.hash).slice(0, 10),
-        isAdmin: false,
-        projectName: null,
-      });
-    }
-
-    return results
-      .sort((a, b) => (b.timestamp || '').localeCompare(a.timestamp || ''))
-      .slice(0, limit);
+    const store = new Store(db);
+    return unifiedSearch({ store, db, dbPath: getDatabasePath(), now: new Date() }, parsed).map((result) => ({
+      id: result.id,
+      category: result.category,
+      timestamp: result.timestamp,
+      title: result.title,
+      subtitle: result.subtitle,
+      context: result.context,
+      isAdmin: result.isAdmin,
+      projectName: result.projectName,
+    }));
   } catch {
     return [];
   } finally {
