@@ -4,6 +4,11 @@ import { buildRecall } from '../../services/recall.js';
 import { resolveProject } from '../../services/projects.js';
 import { runResumeAction, type ResumeActionKind } from '../../services/resume.js';
 
+/** Commander maps --no-fresh to `fresh: false`; accept both shapes. */
+export function shouldCollectFresh(options: { fresh?: boolean; noFresh?: boolean }): boolean {
+  return options.fresh !== false && options.noFresh !== true;
+}
+
 const ACTION_KINDS: ResumeActionKind[] = [
   'open-directory', 'open-terminal', 'open-vscode', 'open-repository',
   'open-pr', 'copy-path', 'copy-command',
@@ -88,11 +93,12 @@ export function registerRecallCommand(program: Command): void {
     .argument('[project]', 'Project name, path fragment, or omitted for the last active project.')
     .option('--project <name>', 'Explicit project name.')
     .option('--last', 'Use the most recently active project.')
+    // Commander maps --no-fresh to options.fresh = false (not options.noFresh).
     .option('--no-fresh', 'Do not perform a fresh read-only Git observation.')
     .option('--detailed', 'Show expanded sections.')
-    .action(async (project: string | undefined, options: { project?: string; last?: boolean; noFresh?: boolean; detailed?: boolean }) => {
+    .action(async (project: string | undefined, options: { project?: string; last?: boolean; fresh?: boolean; detailed?: boolean }) => {
       const query = options.project || (options.last ? undefined : project);
-      await printRecall(query, options);
+      await printRecall(query, { detailed: options.detailed, noFresh: !shouldCollectFresh(options) });
     });
 }
 

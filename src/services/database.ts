@@ -275,7 +275,7 @@ export function restoreBackup(backupPath: string, targetPath: string, confirm: b
   if (!confirm) {
     return {
       validated: true, applied: false,
-      reasons: ['Validation passed. No data was changed. Pass --confirm to replace the database.'],
+      reasons: ['Validation passed. No data was changed. Pass --yes to replace the database.'],
       safetyBackupPath: null,
     };
   }

@@ -8,6 +8,10 @@ dejavu doctor
 
 It reports `healthy`, `warning`, `error`, `not-configured` or `unknown` for each check and includes a secret-leak check. An `unknown` status means the check was not actually performed; it is never reported as success.
 
+### Why one PR shows several review entries
+
+GitHub returns one review object per review submission, including `COMMENTED` reviews. These are distinct activities with distinct GitHub review IDs; DEJAVU persists them under their real IDs and does not merge them. The Timeline shows the review state and PR number (for example `PR review · COMMENTED · #3411`) so distinct submissions are distinguishable. Repeated syncs update those same records instead of inserting new ones.
+
 ## Common issues
 
 | Symptom | Resolution |

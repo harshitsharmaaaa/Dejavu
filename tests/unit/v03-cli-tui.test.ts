@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { buildProgram } from '../../src/cli/program.js';
+import { shouldCollectFresh } from '../../src/cli/commands/recall.js';
 import { NAV_ITEMS, viewForDigit, adjacentView, initialNavigationState } from '../../src/tui/lib/navigation.js';
 import { itemCountForView } from '../../src/tui/lib/filters.js';
 import { emptySnapshot } from '../../src/tui/data/queries.js';
@@ -20,7 +21,14 @@ describe('v0.3 CLI and TUI integration', () => {
     expect(git.commands.map((c) => c.name())).toEqual(expect.arrayContaining(['status', 'overview', 'changes']));
     const db = program.commands.find((c) => c.name() === 'db')!;
     expect(db.commands.map((c) => c.name())).toEqual(expect.arrayContaining(['stats', 'optimize', 'integrity']));
-    expect(VERSION).toBe('0.3.0');
+    expect(VERSION).toBe('0.3.1');
+  });
+
+  it('honours Commander --no-fresh parsing for recall', () => {
+    expect(shouldCollectFresh({})).toBe(true);
+    expect(shouldCollectFresh({ fresh: false })).toBe(false);
+    expect(shouldCollectFresh({ fresh: true })).toBe(true);
+    expect(shouldCollectFresh({ noFresh: true })).toBe(false);
   });
 
   it('keeps backward-compatible digit shortcuts and adds service-backed views', () => {

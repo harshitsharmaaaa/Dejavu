@@ -2,6 +2,19 @@
 
 All notable changes are documented here. v0.3 is the Developer Intelligence Upgrade.
 
+## 0.3.1
+
+Stabilization release based on real-machine QA. No new features.
+
+- Investigated repeated Timeline review entries: they are distinct GitHub review objects with stable review IDs, not duplicate ingestion. Timeline now shows review state and PR number so distinct reviews are distinguishable.
+- Removed redundant review/check retrieval during PR discovery; sync now fetches them once and derives review decisions from the persisted review set. Repeated authenticated syncs produce identical row counts.
+- Stopped using `PR.updated_at` to skip review/check enrichment, since reviews can change independently; checkpoints now record freshness without skipping required data.
+- Cloned API records before enrichment to avoid mutating client-owned objects.
+- Bound `gh` and `git` process output and duration.
+- Fixed `recall --no-fresh`, which Commander parses as `fresh: false`.
+- Corrected restore dry-run guidance to use `--yes`.
+- Added regression tests for review identity, repeated sync, Timeline enrichment and terminal widths 180/150/120/96/90/70.
+
 ## 0.3.0
 
 ### Added

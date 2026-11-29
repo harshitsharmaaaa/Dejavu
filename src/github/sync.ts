@@ -1,6 +1,6 @@
 import { Store } from '../core/db/store.js';
 import { GitHubClient, PullRequest, Review, CheckRun } from './types.js';
-import { isRateLimitError, normalizeCheck } from './normalize.js';
+import { isRateLimitError, normalizeCheck, normalizeReview } from './normalize.js';
 
 export interface GitHubSyncResult {
   prsDiscovered: number;
@@ -14,7 +14,8 @@ export interface GitHubSyncResult {
 export interface SyncOptions {
   state?: 'open' | 'closed' | 'merged' | 'all';
   limit?: number;
-  /** Incremental cursor. Only PRs updated after this ISO timestamp are re-enriched. */
+  /** Freshness cursor. Recorded for diagnostics; enrichment is never skipped
+   * because reviews and checks can change without PR.updated_at changing. */
   since?: string | null;
   checkpointSource?: string;
 }
@@ -61,43 +62,55 @@ export async function syncGitHub(
   for (const pr of prs) {
     result.prsDiscovered++;
     try {
-      const prIdRow = store.getDb().prepare(
-        `SELECT pr.id, pr.last_sync_at FROM pull_requests pr
-          JOIN repositories r ON r.id = pr.repository_id
-         WHERE r.full_name = ? AND pr.number = ? LIMIT 1`,
-      ).get(pr.repositoryFullName, pr.number) as { id: string; last_sync_at: string | null } | undefined;
-      const unchanged = Boolean(
-        since && prIdRow?.last_sync_at && pr.updatedAt && pr.updatedAt <= since && prIdRow.last_sync_at >= since,
-      );
-
       const persistedId = store.upsertPullRequest(pr);
-
-      if (unchanged) {
-        result.skipped++;
-        continue;
-      }
 
       try {
         const reviews: Review[] = await client.getReviews(pr.number, pr.repositoryFullName);
+        // Derive the decision from the authoritative review states collected
+        // here (discovery no longer enriches), keeping the latest state per
+        // reviewer. COMMENTED reviews do not change a decision.
+        const latestByReviewer = new Map<string, string>();
         for (const review of reviews) {
-          review.pullRequestId = persistedId;
-          store.upsertReview(review);
+          // Clone before enriching: client adapters may return shared objects
+          // and must not be mutated by persistence.
+          const record: Review = {
+            ...review,
+            pullRequestId: persistedId,
+            url: review.url || (pr.url ? `${pr.url}#pullrequestreview-${review.id}` : null),
+          };
+          const state = normalizeReview(record.state);
+          if (record.author && (state === 'approved' || state === 'changes_requested')) {
+            latestByReviewer.set(record.author, state);
+          }
+          store.upsertReview(record);
           result.reviewsSynced++;
-          if (review.submittedAt) {
+          if (record.submittedAt) {
             store.insertEvent({
-              id: 'evt:rev:' + review.id,
+              id: 'evt:rev:' + record.id,
               type: 'pr_review',
-              occurredAt: review.submittedAt,
+              occurredAt: record.submittedAt,
               projectId: null,
               repositoryId: pr.repositoryId,
               branch: pr.sourceBranch,
-              commitId: review.commitSha || null,
+              commitId: record.commitSha || null,
               prId: String(pr.number),
               sessionId: null,
               source: 'github',
               association: 'verified',
               confidence: 1.0,
             });
+          }
+        }
+        if (!pr.reviewDecision && latestByReviewer.size > 0) {
+          let hasChanges = false;
+          let hasApproval = false;
+          for (const state of latestByReviewer.values()) {
+            if (state === 'changes_requested') hasChanges = true;
+            if (state === 'approved') hasApproval = true;
+          }
+          pr.reviewDecision = hasChanges ? 'CHANGES_REQUESTED' : hasApproval ? 'APPROVED' : null;
+          if (pr.reviewDecision) {
+            store.getDb().prepare('UPDATE pull_requests SET review_decision = ? WHERE id = ?').run(pr.reviewDecision, persistedId);
           }
         }
       } catch (err) {
@@ -113,8 +126,7 @@ export async function syncGitHub(
           const normalized = normalizeCheck(check.status, check.conclusion);
           if (normalized === 'failure' || normalized === 'cancelled') failed++;
           else if (normalized === 'pending' || normalized === 'in_progress') pending++;
-          check.pullRequestId = persistedId;
-          store.upsertCheckRun(check);
+          store.upsertCheckRun({ ...check, pullRequestId: persistedId });
           result.checksSynced++;
         }
         // Only replace the counters when the lookup actually returned checks.
@@ -166,7 +178,9 @@ export async function syncGitHub(
     lastSuccessAt: result.errors.length === 0 ? successAt : null,
     status: result.errors.length === 0 ? 'ok' : 'partial',
     message: result.errors.length === 0 ? 'Synchronization complete' : `${result.errors.length} warning(s); previous data preserved`,
-    cursor: successAt,
+    // Cursor records the start of this run so the next freshness window has
+    // no gap. It is never used to skip review/check enrichment.
+    cursor: nowIso,
     itemCount: result.prsDiscovered,
   });
   return result;
