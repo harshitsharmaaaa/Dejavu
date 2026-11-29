@@ -254,8 +254,7 @@ function ensureColumn(db: InstanceType<typeof Database>, table: string, column: 
 function ensureSearchIndexes(db: InstanceType<typeof Database>): void {
   const flag = db.prepare("SELECT value FROM user_config WHERE key = 'fts5_schema_version'").get() as { value: string } | undefined;
   if (flag?.value === '1') return;
-  try {
-    db.exec(`
+  const schema = `
       CREATE VIRTUAL TABLE IF NOT EXISTS fts_events USING fts5(
         id UNINDEXED, type, branch, source, project_id UNINDEXED,
         repository_id UNINDEXED, occurred_at UNINDEXED
@@ -274,86 +273,91 @@ function ensureSearchIndexes(db: InstanceType<typeof Database>): void {
       );
 
       CREATE TRIGGER IF NOT EXISTS fts_events_ai AFTER INSERT ON activity_events BEGIN
-        INSERT INTO fts_events(id, type, branch, source, project_id, repository_id, occurred_at)
-        VALUES (new.id, COALESCE(new.type,''), COALESCE(new.branch,''), COALESCE(new.source,''),
+        INSERT INTO fts_events(rowid, id, type, branch, source, project_id, repository_id, occurred_at)
+        VALUES (new.rowid, new.id, COALESCE(new.type,''), COALESCE(new.branch,''), COALESCE(new.source,''),
                 COALESCE(new.project_id,''), COALESCE(new.repository_id,''), COALESCE(new.occurred_at,''));
       END;
       CREATE TRIGGER IF NOT EXISTS fts_events_ad AFTER DELETE ON activity_events BEGIN
-        DELETE FROM fts_events WHERE id = old.id;
+        DELETE FROM fts_events WHERE rowid = old.rowid;
       END;
       CREATE TRIGGER IF NOT EXISTS fts_events_au AFTER UPDATE ON activity_events BEGIN
-        DELETE FROM fts_events WHERE id = old.id;
-        INSERT INTO fts_events(id, type, branch, source, project_id, repository_id, occurred_at)
-        VALUES (new.id, COALESCE(new.type,''), COALESCE(new.branch,''), COALESCE(new.source,''),
+        DELETE FROM fts_events WHERE rowid = old.rowid;
+        INSERT INTO fts_events(rowid, id, type, branch, source, project_id, repository_id, occurred_at)
+        VALUES (new.rowid, new.id, COALESCE(new.type,''), COALESCE(new.branch,''), COALESCE(new.source,''),
                 COALESCE(new.project_id,''), COALESCE(new.repository_id,''), COALESCE(new.occurred_at,''));
       END;
 
       CREATE TRIGGER IF NOT EXISTS fts_commands_ai AFTER INSERT ON terminal_commands BEGIN
-        INSERT INTO fts_commands(id, command, cwd, occurred_at)
-        VALUES (new.id, COALESCE(new.command,''), COALESCE(new.cwd,''), COALESCE(new.executed_at,''));
+        INSERT INTO fts_commands(rowid, id, command, cwd, occurred_at)
+        VALUES (new.rowid, new.id, COALESCE(new.command,''), COALESCE(new.cwd,''), COALESCE(new.executed_at,''));
       END;
       CREATE TRIGGER IF NOT EXISTS fts_commands_ad AFTER DELETE ON terminal_commands BEGIN
-        DELETE FROM fts_commands WHERE id = old.id;
+        DELETE FROM fts_commands WHERE rowid = old.rowid;
       END;
       CREATE TRIGGER IF NOT EXISTS fts_commands_au AFTER UPDATE ON terminal_commands BEGIN
-        DELETE FROM fts_commands WHERE id = old.id;
-        INSERT INTO fts_commands(id, command, cwd, occurred_at)
-        VALUES (new.id, COALESCE(new.command,''), COALESCE(new.cwd,''), COALESCE(new.executed_at,''));
+        DELETE FROM fts_commands WHERE rowid = old.rowid;
+        INSERT INTO fts_commands(rowid, id, command, cwd, occurred_at)
+        VALUES (new.rowid, new.id, COALESCE(new.command,''), COALESCE(new.cwd,''), COALESCE(new.executed_at,''));
       END;
 
       CREATE TRIGGER IF NOT EXISTS fts_projects_ai AFTER INSERT ON projects BEGIN
-        INSERT INTO fts_projects(id, name, path) VALUES (new.id, COALESCE(new.name,''), COALESCE(new.path,''));
+        INSERT INTO fts_projects(rowid, id, name, path) VALUES (new.rowid, new.id, COALESCE(new.name,''), COALESCE(new.path,''));
       END;
       CREATE TRIGGER IF NOT EXISTS fts_projects_ad AFTER DELETE ON projects BEGIN
-        DELETE FROM fts_projects WHERE id = old.id;
+        DELETE FROM fts_projects WHERE rowid = old.rowid;
       END;
       CREATE TRIGGER IF NOT EXISTS fts_projects_au AFTER UPDATE ON projects BEGIN
-        DELETE FROM fts_projects WHERE id = old.id;
-        INSERT INTO fts_projects(id, name, path) VALUES (new.id, COALESCE(new.name,''), COALESCE(new.path,''));
+        DELETE FROM fts_projects WHERE rowid = old.rowid;
+        INSERT INTO fts_projects(rowid, id, name, path) VALUES (new.rowid, new.id, COALESCE(new.name,''), COALESCE(new.path,''));
       END;
 
       CREATE TRIGGER IF NOT EXISTS fts_commits_ai AFTER INSERT ON commits BEGIN
-        INSERT INTO fts_commits(id, hash, message, author, occurred_at)
-        VALUES (new.id, COALESCE(new.hash,''), COALESCE(new.message,''), COALESCE(new.author,''), COALESCE(new.committed_at,''));
+        INSERT INTO fts_commits(rowid, id, hash, message, author, occurred_at)
+        VALUES (new.rowid, new.id, COALESCE(new.hash,''), COALESCE(new.message,''), COALESCE(new.author,''), COALESCE(new.committed_at,''));
       END;
       CREATE TRIGGER IF NOT EXISTS fts_commits_ad AFTER DELETE ON commits BEGIN
-        DELETE FROM fts_commits WHERE id = old.id;
+        DELETE FROM fts_commits WHERE rowid = old.rowid;
       END;
       CREATE TRIGGER IF NOT EXISTS fts_commits_au AFTER UPDATE ON commits BEGIN
-        DELETE FROM fts_commits WHERE id = old.id;
-        INSERT INTO fts_commits(id, hash, message, author, occurred_at)
-        VALUES (new.id, COALESCE(new.hash,''), COALESCE(new.message,''), COALESCE(new.author,''), COALESCE(new.committed_at,''));
+        DELETE FROM fts_commits WHERE rowid = old.rowid;
+        INSERT INTO fts_commits(rowid, id, hash, message, author, occurred_at)
+        VALUES (new.rowid, new.id, COALESCE(new.hash,''), COALESCE(new.message,''), COALESCE(new.author,''), COALESCE(new.committed_at,''));
       END;
 
       CREATE TRIGGER IF NOT EXISTS fts_prs_ai AFTER INSERT ON pull_requests BEGIN
-        INSERT INTO fts_prs(id, number, title, state, repository_id, updated_at)
-        VALUES (new.id, new.number, COALESCE(new.title,''), COALESCE(new.state,''), COALESCE(new.repository_id,''), COALESCE(new.updated_at,''));
+        INSERT INTO fts_prs(rowid, id, number, title, state, repository_id, updated_at)
+        VALUES (new.rowid, new.id, new.number, COALESCE(new.title,''), COALESCE(new.state,''), COALESCE(new.repository_id,''), COALESCE(new.updated_at,''));
       END;
       CREATE TRIGGER IF NOT EXISTS fts_prs_ad AFTER DELETE ON pull_requests BEGIN
-        DELETE FROM fts_prs WHERE id = old.id;
+        DELETE FROM fts_prs WHERE rowid = old.rowid;
       END;
       CREATE TRIGGER IF NOT EXISTS fts_prs_au AFTER UPDATE ON pull_requests BEGIN
-        DELETE FROM fts_prs WHERE id = old.id;
-        INSERT INTO fts_prs(id, number, title, state, repository_id, updated_at)
-        VALUES (new.id, new.number, COALESCE(new.title,''), COALESCE(new.state,''), COALESCE(new.repository_id,''), COALESCE(new.updated_at,''));
+        DELETE FROM fts_prs WHERE rowid = old.rowid;
+        INSERT INTO fts_prs(rowid, id, number, title, state, repository_id, updated_at)
+        VALUES (new.rowid, new.id, new.number, COALESCE(new.title,''), COALESCE(new.state,''), COALESCE(new.repository_id,''), COALESCE(new.updated_at,''));
       END;
 
-      INSERT INTO fts_events(id, type, branch, source, project_id, repository_id, occurred_at)
-        SELECT id, COALESCE(type,''), COALESCE(branch,''), COALESCE(source,''),
+      INSERT INTO fts_events(rowid, id, type, branch, source, project_id, repository_id, occurred_at)
+        SELECT rowid, id, COALESCE(type,''), COALESCE(branch,''), COALESCE(source,''),
                COALESCE(project_id,''), COALESCE(repository_id,''), COALESCE(occurred_at,'') FROM activity_events;
-      INSERT INTO fts_commands(id, command, cwd, occurred_at)
-        SELECT id, COALESCE(command,''), COALESCE(cwd,''), COALESCE(executed_at,'') FROM terminal_commands;
-      INSERT INTO fts_projects(id, name, path)
-        SELECT id, COALESCE(name,''), COALESCE(path,'') FROM projects;
-      INSERT INTO fts_commits(id, hash, message, author, occurred_at)
-        SELECT id, COALESCE(hash,''), COALESCE(message,''), COALESCE(author,''), COALESCE(committed_at,'') FROM commits;
-      INSERT INTO fts_prs(id, number, title, state, repository_id, updated_at)
-        SELECT id, number, COALESCE(title,''), COALESCE(state,''), COALESCE(repository_id,''), COALESCE(updated_at,'') FROM pull_requests;
-    `);
-    db.prepare("INSERT INTO user_config (key, value) VALUES ('fts5_schema_version', '1') ON CONFLICT(key) DO UPDATE SET value = excluded.value").run();
+      INSERT INTO fts_commands(rowid, id, command, cwd, occurred_at)
+        SELECT rowid, id, COALESCE(command,''), COALESCE(cwd,''), COALESCE(executed_at,'') FROM terminal_commands;
+      INSERT INTO fts_projects(rowid, id, name, path)
+        SELECT rowid, id, COALESCE(name,''), COALESCE(path,'') FROM projects;
+      INSERT INTO fts_commits(rowid, id, hash, message, author, occurred_at)
+        SELECT rowid, id, COALESCE(hash,''), COALESCE(message,''), COALESCE(author,''), COALESCE(committed_at,'') FROM commits;
+      INSERT INTO fts_prs(rowid, id, number, title, state, repository_id, updated_at)
+        SELECT rowid, id, number, COALESCE(title,''), COALESCE(state,''), COALESCE(repository_id,''), COALESCE(updated_at,'') FROM pull_requests;
+  `;
+  try {
+    db.transaction(() => {
+      db.exec(schema);
+      db.prepare("INSERT INTO user_config (key, value) VALUES ('fts5_schema_version', '1') ON CONFLICT(key) DO UPDATE SET value = excluded.value").run();
+    })();
   } catch {
-    // FTS5 is optional. The search service detects the missing tables and
-    // uses bounded LIKE queries instead.
+    // FTS5 is optional. The transaction above rolls back partial schema or
+    // backfill work, so the next startup can safely try again. The search
+    // service detects missing tables and uses bounded LIKE queries instead.
   }
 }
 
@@ -447,12 +451,24 @@ function normalizeExistingTimestamps(db: InstanceType<typeof Database>): void {
   ];
   db.transaction(() => {
     for (const [table, column] of targets) {
-      // Rows whose timestamp is not already canonical UTC end in "Z".
-      const rows = db.prepare(`SELECT rowid AS rid, ${column} AS value FROM ${table} WHERE ${column} IS NOT NULL AND ${column} NOT LIKE '%Z' LIMIT 5000`).all() as Array<{ rid: number; value: string }>;
       const update = db.prepare(`UPDATE ${table} SET ${column} = ? WHERE rowid = ?`);
-      for (const row of rows) {
-        const parsed = new Date(row.value);
-        if (!Number.isNaN(parsed.getTime())) update.run(parsed.toISOString(), row.rid);
+      // Rows whose timestamp is not already canonical UTC do not end in "Z".
+      // Page by rowid so unparseable values still advance the cursor and no
+      // eligible row is skipped before the completion flag is written.
+      let cursor = 0;
+      for (;;) {
+        const rows = db.prepare(
+          `SELECT rowid AS rid, ${column} AS value FROM ${table}
+            WHERE rowid > ? AND ${column} IS NOT NULL AND ${column} NOT LIKE '%Z'
+            ORDER BY rowid LIMIT 500`,
+        ).all(cursor) as Array<{ rid: number; value: string }>;
+        if (rows.length === 0) break;
+        for (const row of rows) {
+          const parsed = new Date(row.value);
+          if (!Number.isNaN(parsed.getTime())) update.run(parsed.toISOString(), row.rid);
+          cursor = Math.max(cursor, row.rid);
+        }
+        if (rows.length < 500) break;
       }
     }
     db.prepare("INSERT INTO user_config (key, value) VALUES (?, '1') ON CONFLICT(key) DO UPDATE SET value = '1'").run(flag);

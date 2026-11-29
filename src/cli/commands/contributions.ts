@@ -24,12 +24,12 @@ export function registerContributionsCommand(program: Command): void {
         }
         console.log('\nTIMELINE');
         if (report.timeline.length === 0) console.log('  No observed contribution activity.');
-        else for (const bucket of report.timeline.slice(0, 100)) {
+        else for (const bucket of report.timeline) {
           console.log(`  ${bucket.key}\tPR+${bucket.prsOpened}\tPR~${bucket.prsMerged}\treviews ${bucket.reviews}\tcommits ${bucket.commits}\ttotal ${bucket.total}`);
         }
         if (!report.weekly && report.heatmap.length > 0) {
           console.log('\nHEATMAP DATA (observed activity only)');
-          for (const cell of report.heatmap.slice(0, 100)) console.log(`  ${cell.date}\t${cell.count}`);
+          for (const cell of report.heatmap) console.log(`  ${cell.date}\t${cell.count}`);
         }
         if (options.definitions) {
           console.log('\nDEFINITIONS');

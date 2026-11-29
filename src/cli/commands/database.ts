@@ -19,7 +19,9 @@ export function registerDatabaseCommands(program: Command): void {
     .action(async (options: { dryRun?: boolean; confirm?: boolean; days?: number; includeGit?: boolean }) => {
       await withServices(async (context) => {
         if (options.dryRun || !options.confirm) {
-          const plan = retentionDryRun(context);
+          const plan = retentionDryRun(context, undefined, {
+            olderThanDays: options.days, includeGit: options.includeGit,
+          });
           console.log('CLEANUP DRY RUN — nothing will be deleted.');
           console.log(`Boundary: ${plan.boundary}`);
           for (const [table, count] of Object.entries(plan.wouldRemove)) console.log(`  ${table}: ${count} row(s)`);

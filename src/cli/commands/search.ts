@@ -7,6 +7,8 @@ export function registerSearchCommand(program: Command): void {
   program
     .command('search')
     .description('Search projects, commands, sessions, branches, commits, PRs, reviews, files and events.')
+    // Structured filters are parsed by parseSearchQuery, not by Commander.
+    .allowUnknownOption()
     .argument('<terms...>', 'Search terms and optional filters: --project --repo --type --after --before --branch --session --pr --limit')
     .action(async (terms: string[]) => {
       await withServices(async (context) => {

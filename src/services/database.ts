@@ -1,6 +1,7 @@
 /** Retention, cleanup dry-run, statistics, optimization and WAL-safe backup/restore. */
 
-import { copyFileSync, existsSync, readFileSync, rmSync, statSync, writeFileSync } from 'fs';
+import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'fs';
+import { dirname } from 'path';
 import { createHash } from 'crypto';
 import Database from 'better-sqlite3';
 import type { ServiceContext } from './context.js';
@@ -50,6 +51,12 @@ export interface RetentionPlan {
   wouldRemove: Record<string, number>;
   estimatedBytes: number;
   preserved: string[];
+  includeGit: boolean;
+}
+
+interface CleanupOptions {
+  olderThanDays?: number;
+  includeGit?: boolean;
 }
 
 function cutoffFor(days: number | null, now: Date): string | null {
@@ -57,28 +64,70 @@ function cutoffFor(days: number | null, now: Date): string | null {
   return new Date(now.getTime() - days * 86_400_000).toISOString();
 }
 
-export function retentionDryRun(context: ServiceContext, config: AppConfig = loadConfig()): RetentionPlan {
-  const now = context.now;
-  const plan: RetentionPlan = {
-    boundary: cutoffFor(config.retention.commandsDays, now) || 'none (retention disabled)',
-    wouldRemove: {}, estimatedBytes: 0,
-    preserved: ['commits', 'pull_requests', 'reviews', 'check_runs', 'branch_observations'],
-  };
-  const rules: Array<[string, string, number | null]> = [
-    ['terminal_commands', 'executed_at', config.retention.commandsDays],
-    ['file_events', 'occurred_at', config.retention.fileEventsDays],
-    ['activity_events', 'occurred_at', config.retention.activityEventsDays],
-    ['sessions', 'started_at', config.retention.sessionsDays],
+interface RetentionRule {
+  table: string;
+  column: string;
+  days: number | null;
+  countSql?: string;
+}
+
+function rulesFor(config: AppConfig, options: CleanupOptions): RetentionRule[] {
+  const pick = (days: number | null): number | null => options.olderThanDays ?? days;
+  const rules: RetentionRule[] = [
+    { table: 'terminal_commands', column: 'executed_at', days: pick(config.retention.commandsDays) },
+    { table: 'file_events', column: 'occurred_at', days: pick(config.retention.fileEventsDays) },
+    { table: 'activity_events', column: 'occurred_at', days: pick(config.retention.activityEventsDays) },
+    {
+      table: 'sessions', column: 'started_at', days: pick(config.retention.sessionsDays),
+      // Never delete a session that still has commands inside the retained
+      // window: terminal_commands has a non-cascading foreign key.
+      countSql: `SELECT COUNT(*) AS total FROM sessions s
+                  WHERE s.started_at < ?
+                    AND NOT EXISTS (SELECT 1 FROM terminal_commands tc
+                                     WHERE tc.session_id = s.id AND tc.executed_at >= ?)`,
+    },
   ];
-  for (const [table, column, days] of rules) {
-    const boundary = cutoffFor(days, now);
-    if (!boundary) {
-      plan.wouldRemove[table] = 0;
-      continue;
-    }
-    const row = context.db.prepare(`SELECT COUNT(*) AS total FROM ${table} WHERE ${column} < ?`).get(boundary) as { total: number };
-    plan.wouldRemove[table] = Number(row.total || 0);
-    const sizeRow = context.db.prepare(`SELECT COALESCE(SUM(LENGTH(CAST(${column} AS TEXT))), 0) AS bytes FROM ${table} WHERE ${column} < ?`).get(boundary) as { bytes: number };
+  if (options.includeGit) {
+    const days = pick(config.retention.commandsDays);
+    rules.push(
+      { table: 'reviews', column: 'submitted_at', days },
+      { table: 'check_runs', column: 'completed_at', days },
+      {
+        table: 'pull_requests', column: 'updated_at', days,
+        countSql: `SELECT COUNT(*) AS total FROM pull_requests p
+                    WHERE p.updated_at < ?
+                      AND NOT EXISTS (SELECT 1 FROM reviews rv WHERE rv.pull_request_id = p.id)
+                      AND NOT EXISTS (SELECT 1 FROM check_runs cr WHERE cr.pull_request_id = p.id)`,
+      },
+      { table: 'commits', column: 'committed_at', days },
+    );
+  }
+  return rules;
+}
+
+/** One effective plan used for both the preview and the confirmed deletion. */
+export function retentionDryRun(
+  context: ServiceContext,
+  config: AppConfig = loadConfig(),
+  options: CleanupOptions = {},
+): RetentionPlan {
+  const rules = rulesFor(config, options);
+  const commandBoundary = cutoffFor(rules[0].days, context.now);
+  const plan: RetentionPlan = {
+    boundary: commandBoundary || 'none (retention disabled)',
+    wouldRemove: {}, estimatedBytes: 0,
+    preserved: options.includeGit ? ['branch_observations'] : ['commits', 'pull_requests', 'reviews', 'check_runs', 'branch_observations'],
+    includeGit: Boolean(options.includeGit),
+  };
+  for (const rule of rules) {
+    const boundary = cutoffFor(rule.days, context.now);
+    if (!boundary) { plan.wouldRemove[rule.table] = 0; continue; }
+    const params = rule.table === 'sessions' ? [boundary, commandBoundary || boundary] : [boundary];
+    const row = context.db.prepare(rule.countSql || `SELECT COUNT(*) AS total FROM ${rule.table} WHERE ${rule.column} < ?`).get(...params) as { total: number };
+    plan.wouldRemove[rule.table] = Number(row.total || 0);
+    const sizeRow = context.db.prepare(
+      `SELECT COALESCE(SUM(LENGTH(CAST(${rule.column} AS TEXT))), 0) AS bytes FROM ${rule.table} WHERE ${rule.column} < ?`,
+    ).get(boundary) as { bytes: number };
     plan.estimatedBytes += Number(sizeRow.bytes || 0);
   }
   return plan;
@@ -94,32 +143,30 @@ export function runCleanup(context: ServiceContext, options: {
   confirm: boolean; config?: AppConfig; olderThanDays?: number; includeGit?: boolean;
 }): CleanupResult {
   const config = options.config || loadConfig();
-  const plan = retentionDryRun(context, config);
+  const plan = retentionDryRun(context, config, options);
   if (!options.confirm) {
     return { applied: false, reason: 'Dry run only. No data was deleted. Pass --confirm to apply.', removed: plan.wouldRemove };
   }
+  const commandBoundary = cutoffFor(rulesFor(config, options)[0].days, context.now);
   const removed: Record<string, number> = {};
-  const rules: Array<[string, string, number | null]> = [
-    ['terminal_commands', 'executed_at', config.retention.commandsDays],
-    ['file_events', 'occurred_at', config.retention.fileEventsDays],
-    ['activity_events', 'occurred_at', config.retention.activityEventsDays],
-    ['sessions', 'started_at', config.retention.sessionsDays],
-  ];
-  for (const [table, column, days] of rules) {
-    const boundary = cutoffFor(options.olderThanDays ?? days, context.now);
-    if (!boundary) { removed[table] = 0; continue; }
-    const info = context.db.prepare(`DELETE FROM ${table} WHERE ${column} < ?`).run(boundary);
-    removed[table] = info.changes;
-  }
-  if (options.includeGit) {
-    const boundary = cutoffFor(config.retention.commandsDays, context.now);
-    if (boundary) {
-      for (const [table, column] of [['commits', 'committed_at'], ['pull_requests', 'updated_at'], ['reviews', 'submitted_at'], ['check_runs', 'completed_at']] as const) {
-        const info = context.db.prepare(`DELETE FROM ${table} WHERE ${column} < ?`).run(boundary);
-        removed[table] = info.changes;
+  // A single transaction prevents partial deletions if a foreign-key check
+  // or disk error interrupts the cleanup.
+  context.db.transaction(() => {
+    for (const rule of rulesFor(config, options)) {
+      const boundary = cutoffFor(rule.days, context.now);
+      if (!boundary) { removed[rule.table] = 0; continue; }
+      let sql = `DELETE FROM ${rule.table} WHERE ${rule.column} < ?`;
+      const params: unknown[] = [boundary];
+      if (rule.table === 'sessions') {
+        sql += ' AND NOT EXISTS (SELECT 1 FROM terminal_commands tc WHERE tc.session_id = sessions.id AND tc.executed_at >= ?)';
+        params.push(commandBoundary || boundary);
+      } else if (rule.table === 'pull_requests') {
+        sql += ' AND NOT EXISTS (SELECT 1 FROM reviews rv WHERE rv.pull_request_id = pull_requests.id)'
+          + ' AND NOT EXISTS (SELECT 1 FROM check_runs cr WHERE cr.pull_request_id = pull_requests.id)';
       }
+      removed[rule.table] = context.db.prepare(sql).run(...params).changes;
     }
-  }
+  })();
   return { applied: true, reason: 'Cleanup applied explicitly.', removed };
 }
 
@@ -232,14 +279,26 @@ export function restoreBackup(backupPath: string, targetPath: string, confirm: b
       safetyBackupPath: null,
     };
   }
+  mkdirSync(dirname(targetPath), { recursive: true });
   let safetyBackupPath: string | null = null;
   if (existsSync(targetPath)) {
     // Checkpoint the live database before copying so the safety backup is
-    // complete even when journal_mode is WAL.
+    // complete even when journal_mode is WAL. A busy checkpoint is not thrown
+    // by SQLite, so inspect the result and abort before touching any file.
     try {
       const live = new Database(targetPath);
-      live.pragma('wal_checkpoint(TRUNCATE)');
-      live.close();
+      try {
+        const checkpoint = live.pragma('wal_checkpoint(TRUNCATE)') as Array<{ busy: number }>;
+        if (Number(checkpoint[0]?.busy ?? 1) !== 0) {
+          return {
+            validated: true, applied: false,
+            reasons: ['Could not checkpoint the target database (busy). Close other DEJAVU processes and retry; no files were changed.'],
+            safetyBackupPath: null,
+          };
+        }
+      } finally {
+        live.close();
+      }
     } catch (error) {
       return { validated: true, applied: false, reasons: ['Could not checkpoint target database: ' + String(error)], safetyBackupPath: null };
     }
@@ -250,7 +309,29 @@ export function restoreBackup(backupPath: string, targetPath: string, confirm: b
     const path = targetPath + suffix;
     if (existsSync(path)) rmSync(path, { force: true });
   }
-  copyFileSync(backupPath, targetPath);
+  try {
+    copyFileSync(backupPath, targetPath);
+  } catch (error) {
+    const message = String(error);
+    if (safetyBackupPath) {
+      try {
+        copyFileSync(safetyBackupPath, targetPath);
+        return {
+          validated: true, applied: false, safetyBackupPath,
+          reasons: [`Restore failed: ${message}. The previous database was recovered from the safety copy; no data was lost.`],
+        };
+      } catch (rollbackError) {
+        return {
+          validated: true, applied: false, safetyBackupPath,
+          reasons: [`Restore failed: ${message}. Automatic recovery also failed: ${String(rollbackError)}. Restore the safety copy manually.`],
+        };
+      }
+    }
+    return {
+      validated: true, applied: false, safetyBackupPath: null,
+      reasons: [`Restore failed: ${message}. No safety copy existed, so the target may be incomplete.`],
+    };
+  }
   return {
     validated: true, applied: true,
     reasons: ['Restore completed. A safety backup of the previous database was kept when one existed.'],

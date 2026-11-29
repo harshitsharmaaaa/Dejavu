@@ -145,20 +145,32 @@ export function buildBriefing(context: ServiceContext, options: BriefingOptions 
     const projectCommits = repo
       ? countRows(db, 'SELECT COUNT(*) AS total FROM commits WHERE repository_id = ? AND committed_at >= ? AND committed_at <= ?', [repo.id, from, to])
       : 0;
-    const projectPrs = countRows(
-      db,
-      `SELECT COUNT(*) AS total FROM pull_requests p LEFT JOIN repositories r ON r.id = p.repository_id
-        WHERE (r.local_path = ? OR p.source_branch = ?) AND (p.created_at >= ? AND p.created_at <= ? OR p.updated_at >= ? AND p.updated_at <= ?)`,
-      [String(row.path), branch, from, to, from, to],
-    );
+    // A branch name alone is not project identity: two projects can both use
+    // `main`. Scope PRs to the resolved repository before any branch match.
+    const projectPrs = repo
+      ? countRows(
+        db,
+        `SELECT COUNT(*) AS total FROM pull_requests p LEFT JOIN repositories r ON r.id = p.repository_id
+          WHERE p.repository_id = ?
+            AND (r.local_path = ? OR p.source_branch = ?)
+            AND (p.created_at >= ? AND p.created_at <= ? OR p.updated_at >= ? AND p.updated_at <= ?)`,
+        [repo.id, String(row.path), branch, from, to, from, to],
+      )
+      : 0;
     const projectSessionIds = new Set(
       events.filter((event) => event.project_id === projectId && event.session_id).map((event) => String(event.session_id)),
     );
+    // Attribute commands by working directory, never by session membership:
+    // one session can visit several projects.
+    const normalizedPath = String(row.path).replace(/\\/g, '/').toLowerCase();
     const projectCommands = countRows(
       db,
-      `SELECT COUNT(*) AS total FROM terminal_commands WHERE executed_at >= ? AND executed_at <= ?
-        AND (${Array.from({ length: Math.max(1, projectSessionIds.size) }).fill('session_id = ?').join(' OR ')})`,
-      [from, to, ...(projectSessionIds.size > 0 ? Array.from(projectSessionIds) : ['__none__'])],
+      `SELECT COUNT(*) AS total FROM (
+         SELECT executed_at, lower(replace(COALESCE(cwd,''), '\\', '/')) AS norm FROM terminal_commands
+       )
+        WHERE executed_at >= ? AND executed_at <= ?
+          AND (norm = ? OR (substr(?, 1, length(norm)) = norm AND substr(?, length(norm) + 1, 1) = '/'))`,
+      [from, to, normalizedPath, normalizedPath, normalizedPath],
     );
     const projectFiles = countRows(db, 'SELECT COUNT(*) AS total FROM file_events WHERE project_id = ? AND occurred_at >= ? AND occurred_at <= ?', [projectId, from, to]);
 
@@ -209,14 +221,23 @@ export function buildBriefing(context: ServiceContext, options: BriefingOptions 
       ORDER BY COALESCE(p.merged_at, p.created_at) DESC LIMIT 100`,
   ).all(from, to, from, to) as Array<Record<string, unknown>>;
   for (const pr of prRows) {
-    const merged = Boolean(pr.merged_at);
-    milestones.push({
-      at: String(merged ? pr.merged_at : pr.created_at),
-      kind: merged ? 'pr-merged' : 'pr-opened',
-      label: `${merged ? 'Merged' : 'Opened'} PR #${String(pr.number)}`,
-      detail: `${String(pr.title)} — ${String(pr.repository_name || 'unknown repository')}`,
-      source: 'github', association: 'verified', confidence: 1,
-    });
+    const detail = `${String(pr.title)} — ${String(pr.repository_name || 'unknown repository')}`;
+    // Evaluate each lifecycle event independently: a PR opened in January and
+    // merged in February must produce only the milestone inside this window.
+    if (pr.created_at && String(pr.created_at) >= from && String(pr.created_at) <= to) {
+      milestones.push({
+        at: String(pr.created_at), kind: 'pr-opened',
+        label: `Opened PR #${String(pr.number)}`, detail,
+        source: 'github', association: 'verified', confidence: 1,
+      });
+    }
+    if (pr.merged_at && String(pr.merged_at) >= from && String(pr.merged_at) <= to) {
+      milestones.push({
+        at: String(pr.merged_at), kind: 'pr-merged',
+        label: `Merged PR #${String(pr.number)}`, detail,
+        source: 'github', association: 'verified', confidence: 1,
+      });
+    }
   }
 
   const reviewRows = store.listReviewsSince(from).filter((review) => {

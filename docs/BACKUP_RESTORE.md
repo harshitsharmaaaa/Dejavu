@@ -28,5 +28,6 @@ Restore validates format, version, schema compatibility, checksum, required migr
 
 - **Corrupt backup** — validation fails before any file is touched; use an earlier backup.
 - **Incompatible schema** — upgrade DEJAVU or restore with a matching version; no forced overwrite.
-- **Permission errors** — restore aborts with a clear reason and keeps the original database.
+- **Permission errors / busy checkpoint** — restore aborts before any file is changed; the original database remains in place.
+- **Failure during the final copy** — if a safety copy exists, restore attempts to recover the previous database automatically and reports the failure together with the safety-copy path. Without a safety copy, the result explicitly says the target may be incomplete; verify integrity before continuing.
 - **Wrong confirmation** — validation-only runs never modify the database.

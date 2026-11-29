@@ -34,7 +34,7 @@ export function registerAttentionCommand(program: Command): void {
         let items = report.items;
         if (options.prs) items = items.filter((item) => item.prNumber !== null);
         if (options.projects) items = items.filter((item) => item.projectName !== null || item.kind === 'database-warning' || item.kind.endsWith('failure'));
-        console.log(`ATTENTION CENTER — critical ${report.counts.critical}, needs attention ${report.counts['needs-attention']}, informational ${report.counts.informational}`);
+        console.log(`ATTENTION CENTER — showing ${items.length} of ${report.items.length} items: critical ${items.filter((i) => i.priority === 'critical').length}, needs attention ${items.filter((i) => i.priority === 'needs-attention').length}, informational ${items.filter((i) => i.priority === 'informational').length}`);
         printItems(items, Boolean(options.detailed));
         for (const note of report.notes) console.log('NOTE: ' + note);
       });

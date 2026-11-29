@@ -55,7 +55,10 @@ export function buildResumeSuggestions(
     { kind: 'open-pr', label: 'Open associated PR', value: details.prUrl || '', available: Boolean(details.prUrl), reason: details.prUrl ? undefined : 'No associated PR observed', requiresConfirmation: true },
     { kind: 'copy-path', label: 'Copy directory path', value: project.path, available: true, requiresConfirmation: true },
   ];
-  const suggestedCommand = `cd "${project.path}"${details.branch ? ` && git status --short --branch  # observed branch: ${details.branch}` : ''}`;
+  // Single quotes are literal in PowerShell: a path containing $() is not
+  // evaluated. Semicolons work in both PowerShell 7 and Windows PowerShell 5.1.
+  const literalPath = "'" + project.path.replace(/'/g, "''") + "'";
+  const suggestedCommand = `cd ${literalPath}; git status --short --branch${details.branch ? `  # observed branch: ${details.branch}` : ''}`;
   actions.push({ kind: 'copy-command', label: 'Copy a suggested (read-only) command', value: suggestedCommand, available: true, requiresConfirmation: true });
   void context;
   return {

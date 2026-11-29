@@ -15,6 +15,7 @@ function formatDetail(detail: ReturnType<typeof buildSessionDetail>): string {
   lines.push(`  Repository:${detail.repository ? ' ' + detail.repository : ' unavailable'}`);
   lines.push(`  Branch:    ${detail.branch || 'unavailable'}`);
   lines.push(`  Commands:  ${detail.commands.length} · Commits: ${detail.commits.length} · Files: ${detail.files.length} · PRs: ${detail.prs.length}`);
+  if (detail.prs.length > 0) lines.push('  PR refs:   ' + detail.prs.map((pr) => '#' + pr.number + ' (' + pr.state + ')').join(', '));
   lines.push('');
   lines.push('CHRONOLOGICAL TIMELINE');
   if (detail.timeline.length === 0) lines.push('  No observed events in this session.');

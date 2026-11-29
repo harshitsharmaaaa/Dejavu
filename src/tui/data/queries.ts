@@ -380,8 +380,9 @@ export function loadSnapshot(): DashboardSnapshot {
 export function searchStore(rawQuery: string, limit = LIMITS.search): SearchResult[] {
   const query = normalizeQuery(rawQuery);
   if (!query) return [];
-  const parsed = parseSearchQuery(query.split(/\s+/).filter(Boolean));
-  parsed.limit = Math.min(parsed.limit, limit);
+  const parsed = parseSearchQuery(query.split(/\s+/).filter(Boolean), limit);
+  // An explicit --limit is still capped by the caller's bound.
+  if (parsed.limitExplicit) parsed.limit = Math.min(parsed.limit, limit);
   let db: Db | null = null;
   try {
     db = openDatabase();

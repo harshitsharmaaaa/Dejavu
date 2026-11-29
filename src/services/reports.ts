@@ -56,18 +56,18 @@ export function renderReport(data: ReportData, format: ReportFormat): string {
     return redactSecrets(JSON.stringify(data, null, 2));
   }
   if (format === 'csv') {
-    const rows: string[][] = [['section', 'timestamp', 'name', 'detail', 'source', 'association', 'confidence']];
+    const rows: string[][] = [['section', 'timestamp', 'name', 'detail', 'source', 'association', 'confidence', 'freshness', 'priority']];
     for (const milestone of data.briefing.milestones) {
-      rows.push(['milestone', milestone.at, milestone.label, milestone.detail, milestone.source, milestone.association, String(milestone.confidence)]);
+      rows.push(['milestone', milestone.at, milestone.label, milestone.detail, milestone.source, milestone.association, String(milestone.confidence), '', '']);
     }
     for (const item of data.attention.items) {
-      rows.push(['attention', data.generatedAt, item.title, item.detail, item.kind, item.freshness, item.priority]);
+      rows.push(['attention', data.generatedAt, item.title, `${item.detail} (${item.priority})`, item.kind, 'documented-rule', '', item.freshness, item.priority]);
     }
     for (const project of data.briefing.projects) {
-      rows.push(['project', project.lastActiveAt || '', project.name, project.path, project.repository || '', 'observed', String(project.commits)]);
+      rows.push(['project', project.lastActiveAt || '', project.name, `${project.path} (commits ${project.commits})`, project.repository || '', 'observed', '1', '', '']);
     }
     for (const bucket of data.contributions.timeline) {
-      rows.push(['contribution', bucket.key, bucket.label, `opened ${bucket.prsOpened}, merged ${bucket.prsMerged}, reviews ${bucket.reviews}, commits ${bucket.commits}`, 'aggregated', 'observed', String(bucket.total)]);
+      rows.push(['contribution', bucket.key, bucket.label, `opened ${bucket.prsOpened}, merged ${bucket.prsMerged}, reviews ${bucket.reviews}, commits ${bucket.commits}`, 'aggregated', 'observed', '1', '', '']);
     }
     return rows.map((row) => row.map((cell) => '"' + redact(cell).replace(/"/g, '""') + '"').join(',')).join('\n');
   }

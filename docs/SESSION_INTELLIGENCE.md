@@ -4,9 +4,11 @@ Commands: `dejavu sessions`, `dejavu sessions --today`, `dejavu sessions --proje
 
 A session is reconstructed from observed session identifiers emitted by the PowerShell module and from events that explicitly reference those identifiers. It is not an arbitrary time bucket.
 
+The synthetic `historical` group created by `dejavu init` when importing PSReadLine history is **not** an observed shell session: it can combine commands from multiple real sessions and its timestamps are labelled inferred. Treat it as an import group rather than a reconstructed session.
+
 ## Displayed information
 
-- Session id, shell, start time, last activity, end time (if observed)
+- Session id, shell, start time, end time (if observed)
 - Project and repository (via explicit event identifiers or command working directory)
 - Branch (from attributable events)
 - Commands, commits, file events and PR references

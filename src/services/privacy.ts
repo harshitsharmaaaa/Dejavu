@@ -4,7 +4,8 @@ import type { ServiceContext } from './context.js';
 import { loadConfig, CONFIG_ALLOW_LIST, type AppConfig } from '../core/config/config.js';
 import { getConfigPath, getDatabasePath, getLogPath } from '../core/paths/paths.js';
 import { getShellPaths, getShellStatus } from '../shell/powershell.js';
-import { detectEnvironment } from '../core/env/detect.js';
+import { detectEnvironment, type DetectedEnvironment } from '../core/env/detect.js';
+import type { ShellStatus } from '../shell/powershell.js';
 
 export interface PrivacyAudit {
   generatedAt: string;
@@ -22,9 +23,15 @@ export interface PrivacyAudit {
   configPath: string;
 }
 
-export function buildPrivacyAudit(context: ServiceContext, config: AppConfig = loadConfig()): PrivacyAudit {
-  const shellStatus = getShellStatus();
-  const env = detectEnvironment();
+export function buildPrivacyAudit(
+  context: ServiceContext,
+  config: AppConfig = loadConfig(),
+  dependencies: { environment?: DetectedEnvironment; shellStatus?: ShellStatus } = {},
+): PrivacyAudit {
+  // Injectable so tests can assert privacy declarations without spawning
+  // shell/Git/GitHub probes.
+  const shellStatus = dependencies.shellStatus ?? getShellStatus();
+  const env = dependencies.environment ?? detectEnvironment();
   const syncMeta = context.store.getSyncMetadata('github_last_sync');
   return {
     generatedAt: context.now.toISOString(),

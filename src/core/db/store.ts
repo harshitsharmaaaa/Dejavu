@@ -76,14 +76,18 @@ export class Store {
 
   private pathCandidates<T extends { path: string }>(table: 'projects' | 'repositories', filePathOrDir: string): T[] {
     const normalized = filePathOrDir.replace(/\\/g, '/').toLowerCase();
-    // Filter in SQLite instead of allocating every row in JS. The expression
-    // normalizes Windows separators so both stored forms compare equally.
+    const column = table === 'projects' ? 'path' : 'local_path';
+    // Select stored ANCESTORS of the input (not descendants). substr-based
+    // comparison avoids LIKE wildcards in paths that contain % or _.
     return this.db.prepare(
-      `SELECT * FROM ${table}
-        WHERE lower(replace(${table === 'projects' ? 'path' : 'local_path'}, '\\', '/')) = ?
-           OR lower(replace(${table === 'projects' ? 'path' : 'local_path'}, '\\', '/')) LIKE ?
+      `SELECT * FROM (
+         SELECT *, lower(replace(${column}, '\\', '/')) AS normalized_path FROM ${table}
+       )
+        WHERE normalized_path = ?
+           OR (substr(?, 1, length(normalized_path)) = normalized_path
+               AND substr(?, length(normalized_path) + 1, 1) = '/')
         LIMIT 500`,
-    ).all(normalized, normalized + '/%') as T[];
+    ).all(normalized, normalized, normalized) as T[];
   }
 
   findProjectForPath(filePathOrDir: string): { id: string; path: string; name: string } | null {
@@ -107,11 +111,15 @@ export class Store {
   findRepositoryForPath(filePathOrDir: string): { id: string; fullName: string; localPath: string; remoteUrl: string | null } | null {
     const normalized = filePathOrDir.replace(/\\/g, '/').toLowerCase();
     const repos = this.db.prepare(
-      `SELECT id, full_name, local_path, remote_url FROM repositories
-        WHERE lower(replace(local_path, '\\', '/')) = ?
-           OR lower(replace(local_path, '\\', '/')) LIKE ?
+      `SELECT id, full_name, local_path, remote_url FROM (
+         SELECT id, full_name, local_path, remote_url,
+                lower(replace(local_path, '\\', '/')) AS normalized_path FROM repositories
+       )
+        WHERE normalized_path = ?
+           OR (substr(?, 1, length(normalized_path)) = normalized_path
+               AND substr(?, length(normalized_path) + 1, 1) = '/')
         LIMIT 500`,
-    ).all(normalized, normalized + '/%') as Array<{ id: string; full_name: string; local_path: string; remote_url: string | null }>;
+    ).all(normalized, normalized, normalized) as Array<{ id: string; full_name: string; local_path: string; remote_url: string | null }>;
     let bestMatch: { id: string; fullName: string; localPath: string; remoteUrl: string | null } | null = null;
     let longestPathLen = -1;
 
@@ -599,10 +607,13 @@ export class Store {
   }
 
   ftsSearch(table: 'fts_events' | 'fts_commands' | 'fts_projects' | 'fts_commits' | 'fts_prs', query: string, limit: number): Array<Record<string, unknown>> {
-    // FTS5 MATCH syntax is parameterized; the query string is a bound value,
-    // never concatenated into SQL. Quote it as a phrase to avoid syntax errors.
+    // Quote a plain term as a prefix phrase. Parameterized, never concatenated.
     const safe = '"' + query.replace(/"/g, '""') + '"*';
-    return this.db.prepare(`SELECT * FROM ${table} WHERE ${table} MATCH ? ORDER BY rowid DESC LIMIT ?`).all(safe, Math.max(1, Math.min(200, limit))) as Array<Record<string, unknown>>;
+    return this.ftsMatch(table, safe, limit);
+  }
+
+  ftsMatch(table: 'fts_events' | 'fts_commands' | 'fts_projects' | 'fts_commits' | 'fts_prs', expression: string, limit: number): Array<Record<string, unknown>> {
+    return this.db.prepare(`SELECT * FROM ${table} WHERE ${table} MATCH ? ORDER BY rowid DESC LIMIT ?`).all(expression, Math.max(1, Math.min(1000, limit))) as Array<Record<string, unknown>>;
   }
 
   search(query: string): Array<Record<string, unknown>> {

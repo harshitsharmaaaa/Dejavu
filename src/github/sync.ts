@@ -117,11 +117,16 @@ export async function syncGitHub(
           store.upsertCheckRun(check);
           result.checksSynced++;
         }
-        // Persist computed counts from normalized data rather than trusting a
-        // possibly stale summary from the discovery response.
-        store.getDb().prepare('UPDATE pull_requests SET failed_checks = ?, pending_checks = ? WHERE id = ?').run(failed, pending, persistedId);
-        pr.failedChecks = failed;
-        pr.pendingChecks = pending;
+        // Only replace the counters when the lookup actually returned checks.
+        // An empty result also means "unavailable" for the gh-based client,
+        // and must not silently erase a failed-check signal from discovery.
+        if (checkRuns.length > 0) {
+          store.getDb().prepare('UPDATE pull_requests SET failed_checks = ?, pending_checks = ? WHERE id = ?').run(failed, pending, persistedId);
+          pr.failedChecks = failed;
+          pr.pendingChecks = pending;
+        } else if (pr.failedChecks > 0 || pr.pendingChecks > 0) {
+          result.errors.push('Check runs for PR #' + pr.number + ' were unavailable; existing check counts were preserved.');
+        }
 
         if (failed > 0 && pr.updatedAt) {
           store.insertEvent({

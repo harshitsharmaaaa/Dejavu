@@ -17,15 +17,16 @@ export interface ParsedSearch {
   session: string | null;
   pr: string | null;
   limit: number;
+  limitExplicit: boolean;
   unknown: string[];
 }
 
 const VALUE_FLAGS = new Set(['--project', '--repo', '--type', '--after', '--before', '--branch', '--session', '--pr', '--limit']);
 
-export function parseSearchQuery(args: string[]): ParsedSearch {
+export function parseSearchQuery(args: string[], defaultLimit = 50): ParsedSearch {
   const parsed: ParsedSearch = {
     terms: [], project: null, repo: null, type: null, after: null, before: null,
-    branch: null, session: null, pr: null, limit: 50, unknown: [],
+    branch: null, session: null, pr: null, limit: defaultLimit, limitExplicit: false, unknown: [],
   };
   for (let i = 0; i < args.length; i++) {
     const token = args[i];
@@ -42,7 +43,8 @@ export function parseSearchQuery(args: string[]): ParsedSearch {
       else if (token === '--pr') parsed.pr = value;
       else if (token === '--limit') {
         const n = Number(value);
-        parsed.limit = Number.isFinite(n) ? Math.max(1, Math.min(200, Math.floor(n))) : 50;
+        parsed.limit = Number.isFinite(n) ? Math.max(1, Math.min(200, Math.floor(n))) : defaultLimit;
+        parsed.limitExplicit = true;
       }
       continue;
     }
@@ -78,20 +80,25 @@ function likePattern(parsed: ParsedSearch): string {
 }
 
 function ftsExpression(parsed: ParsedSearch): string {
-  return parsed.terms.map((term) => '"' + term.replace(/"/g, '""') + '"').join(' AND ');
+  // Prefix each term so partial words still match, and combine terms with
+  // FTS5's AND operator. The whole expression is passed verbatim as a bound
+  // MATCH value by Store.ftsMatch.
+  return parsed.terms.map((term) => '"' + term.replace(/"/g, '""') + '"*').join(' AND ');
 }
 
 function ftsIds(store: Store, table: 'fts_events' | 'fts_commands' | 'fts_projects' | 'fts_commits' | 'fts_prs', parsed: ParsedSearch): Set<string> | null {
   if (parsed.terms.length === 0 || !store.hasFts5()) return null;
   try {
-    return new Set(store.ftsSearch(table, ftsExpression(parsed), 200).map((row) => String(row.id)));
+    // ftsExpression already contains FTS5 operators; pass it verbatim as a
+    // bound MATCH expression instead of quoting it as one literal phrase.
+    return new Set(store.ftsMatch(table, ftsExpression(parsed), 1000).map((row) => String(row.id)));
   } catch {
     return null;
   }
 }
 
 function inClause(ids: Set<string>): { sql: string; params: string[] } {
-  const values = Array.from(ids).slice(0, 200);
+  const values = Array.from(ids).slice(0, 1000);
   return { sql: values.map(() => '?').join(','), params: values };
 }
 
@@ -119,18 +126,21 @@ export function unifiedSearch(context: ServiceContext, parsed: ParsedSearch): Un
   const hasText = parsed.terms.length > 0;
   const results: UnifiedSearchResult[] = [];
   const cap = parsed.limit;
+  // Fetch a wider candidate set so structured filters are applied before the
+  // final result cap instead of filtering an already-truncated newest slice.
+  const candidateLimit = Math.min(1000, Math.max(cap * 10, 200));
 
   const eventIds = ftsIds(store, 'fts_events', parsed);
   const eventRows = eventIds
-    ? db.prepare(`SELECT * FROM activity_events WHERE id IN (${inClause(eventIds).sql}) ORDER BY occurred_at DESC LIMIT ?`).all(...inClause(eventIds).params, cap) as Array<Record<string, unknown>>
+    ? db.prepare(`SELECT * FROM activity_events WHERE id IN (${inClause(eventIds).sql}) ORDER BY occurred_at DESC LIMIT ?`).all(...inClause(eventIds).params, candidateLimit) as Array<Record<string, unknown>>
     : hasText
       ? db.prepare(
         `SELECT * FROM activity_events WHERE
           LOWER(COALESCE(type,'')) LIKE ? OR LOWER(COALESCE(branch,'')) LIKE ?
           OR LOWER(COALESCE(source,'')) LIKE ? OR LOWER(COALESCE(pr_id,'')) LIKE ?
           ORDER BY occurred_at DESC LIMIT ?`,
-      ).all(pattern, pattern, pattern, pattern, cap) as Array<Record<string, unknown>>
-      : db.prepare('SELECT * FROM activity_events ORDER BY occurred_at DESC LIMIT ?').all(cap) as Array<Record<string, unknown>>;
+      ).all(pattern, pattern, pattern, pattern, candidateLimit) as Array<Record<string, unknown>>
+      : db.prepare('SELECT * FROM activity_events ORDER BY occurred_at DESC LIMIT ?').all(candidateLimit) as Array<Record<string, unknown>>;
   for (const row of eventRows) {
     const projectName = row.project_id ? (db.prepare('SELECT name FROM projects WHERE id = ?').get(row.project_id) as { name: string } | undefined)?.name ?? null : null;
     const repositoryName = row.repository_id ? (db.prepare('SELECT full_name FROM repositories WHERE id = ?').get(row.repository_id) as { full_name: string } | undefined)?.full_name ?? null : null;
@@ -152,10 +162,10 @@ export function unifiedSearch(context: ServiceContext, parsed: ParsedSearch): Un
 
   const commandIds = ftsIds(store, 'fts_commands', parsed);
   const commandRows = commandIds
-    ? db.prepare(`SELECT * FROM terminal_commands WHERE id IN (${inClause(commandIds).sql}) ORDER BY executed_at DESC LIMIT ?`).all(...inClause(commandIds).params, cap) as Array<Record<string, unknown>>
+    ? db.prepare(`SELECT * FROM terminal_commands WHERE id IN (${inClause(commandIds).sql}) ORDER BY executed_at DESC LIMIT ?`).all(...inClause(commandIds).params, candidateLimit) as Array<Record<string, unknown>>
     : hasText
-      ? db.prepare('SELECT * FROM terminal_commands WHERE LOWER(command) LIKE ? OR LOWER(COALESCE(cwd,\'\')) LIKE ? ORDER BY executed_at DESC LIMIT ?').all(pattern, pattern, cap) as Array<Record<string, unknown>>
-      : db.prepare('SELECT * FROM terminal_commands ORDER BY executed_at DESC LIMIT ?').all(cap) as Array<Record<string, unknown>>;
+      ? db.prepare('SELECT * FROM terminal_commands WHERE LOWER(command) LIKE ? OR LOWER(COALESCE(cwd,\'\')) LIKE ? ORDER BY executed_at DESC LIMIT ?').all(pattern, pattern, candidateLimit) as Array<Record<string, unknown>>
+      : db.prepare('SELECT * FROM terminal_commands ORDER BY executed_at DESC LIMIT ?').all(candidateLimit) as Array<Record<string, unknown>>;
   for (const row of commandRows) {
     if (!matchesTimeFilter(parsed, String(row.executed_at))) continue;
     if (parsed.session && String(row.session_id || '') !== parsed.session) continue;
@@ -164,22 +174,25 @@ export function unifiedSearch(context: ServiceContext, parsed: ParsedSearch): Un
       const match = row.cwd ? store.findProjectForPath(String(row.cwd)) : null;
       if (!match || !matchesProjectFilter(parsed, match.name, match.id)) continue;
     }
+    const commandRepository = row.cwd ? store.findRepositoryForPath(String(row.cwd))?.fullName ?? null : null;
+    if (!matchesRepoFilter(parsed, commandRepository)) continue;
     results.push({
       id: String(row.id), category: 'command', timestamp: String(row.executed_at),
       title: String(row.command), subtitle: String(row.cwd || ''), context: String(row.source),
-      isAdmin: /dejavu/i.test(String(row.command)), projectName: null, repositoryName: null,
+      isAdmin: /dejavu/i.test(String(row.command)), projectName: null, repositoryName: commandRepository,
       confidence: row.timestamp_kind === 'inferred' ? 0.5 : 1, association: String(row.timestamp_kind || 'observed'),
     });
   }
 
   const projectIds = ftsIds(store, 'fts_projects', parsed);
   const projectRows = projectIds
-    ? db.prepare(`SELECT * FROM projects WHERE id IN (${inClause(projectIds).sql}) ORDER BY last_activity_at DESC LIMIT ?`).all(...inClause(projectIds).params, cap) as Array<Record<string, unknown>>
+    ? db.prepare(`SELECT * FROM projects WHERE id IN (${inClause(projectIds).sql}) ORDER BY last_activity_at DESC LIMIT ?`).all(...inClause(projectIds).params, candidateLimit) as Array<Record<string, unknown>>
     : hasText
-      ? db.prepare('SELECT * FROM projects WHERE LOWER(name) LIKE ? OR LOWER(path) LIKE ? ORDER BY last_activity_at DESC LIMIT ?').all(pattern, pattern, cap) as Array<Record<string, unknown>>
-      : db.prepare('SELECT * FROM projects ORDER BY last_activity_at DESC LIMIT ?').all(cap) as Array<Record<string, unknown>>;
+      ? db.prepare('SELECT * FROM projects WHERE LOWER(name) LIKE ? OR LOWER(path) LIKE ? ORDER BY last_activity_at DESC LIMIT ?').all(pattern, pattern, candidateLimit) as Array<Record<string, unknown>>
+      : db.prepare('SELECT * FROM projects ORDER BY last_activity_at DESC LIMIT ?').all(candidateLimit) as Array<Record<string, unknown>>;
   for (const row of projectRows) {
     if (!matchesProjectFilter(parsed, String(row.name), String(row.id))) continue;
+    if (!matchesTimeFilter(parsed, row.last_activity_at ? String(row.last_activity_at) : null)) continue;
     if (parsed.type && parsed.type !== 'project') continue;
     results.push({
       id: String(row.id), category: 'project', timestamp: row.last_activity_at ? String(row.last_activity_at) : null,
@@ -188,12 +201,35 @@ export function unifiedSearch(context: ServiceContext, parsed: ParsedSearch): Un
     });
   }
 
+  // Repositories are a first-class search category, not just a filter.
+  const repositoryRows = db.prepare(
+    `SELECT id, full_name, local_path, remote_url, updated_at FROM repositories
+      ORDER BY updated_at DESC LIMIT ?`,
+  ).all(candidateLimit) as Array<Record<string, unknown>>;
+  for (const row of repositoryRows) {
+    const fullName = String(row.full_name || '');
+    const text = `${fullName} ${String(row.local_path || '')} ${String(row.remote_url || '')}`;
+    if (hasText && !text.toLowerCase().includes(parsed.terms.join(' ').toLowerCase())) continue;
+    if (parsed.type && parsed.type !== 'repository') continue;
+    if (!matchesRepoFilter(parsed, fullName)) continue;
+    if (!matchesTimeFilter(parsed, row.updated_at ? String(row.updated_at) : null)) continue;
+    if (parsed.project) {
+      const match = store.findProjectForPath(String(row.local_path));
+      if (!match || !matchesProjectFilter(parsed, match.name, match.id)) continue;
+    }
+    results.push({
+      id: String(row.id), category: 'repository', timestamp: row.updated_at ? String(row.updated_at) : null,
+      title: fullName, subtitle: String(row.local_path || ''), context: String(row.remote_url || 'no remote'),
+      isAdmin: false, projectName: null, repositoryName: fullName, confidence: 1, association: 'verified',
+    });
+  }
+
   const commitIds = ftsIds(store, 'fts_commits', parsed);
   const commitRows = commitIds
-    ? db.prepare(`SELECT c.*, r.full_name AS repository_name FROM commits c LEFT JOIN repositories r ON r.id = c.repository_id WHERE c.id IN (${inClause(commitIds).sql}) ORDER BY c.committed_at DESC LIMIT ?`).all(...inClause(commitIds).params, cap) as Array<Record<string, unknown>>
+    ? db.prepare(`SELECT c.*, r.full_name AS repository_name FROM commits c LEFT JOIN repositories r ON r.id = c.repository_id WHERE c.id IN (${inClause(commitIds).sql}) ORDER BY c.committed_at DESC LIMIT ?`).all(...inClause(commitIds).params, candidateLimit) as Array<Record<string, unknown>>
     : hasText
-      ? db.prepare(`SELECT c.*, r.full_name AS repository_name FROM commits c LEFT JOIN repositories r ON r.id = c.repository_id WHERE LOWER(c.message) LIKE ? OR LOWER(c.hash) LIKE ? ORDER BY c.committed_at DESC LIMIT ?`).all(pattern, pattern, cap) as Array<Record<string, unknown>>
-      : db.prepare(`SELECT c.*, r.full_name AS repository_name FROM commits c LEFT JOIN repositories r ON r.id = c.repository_id ORDER BY c.committed_at DESC LIMIT ?`).all(cap) as Array<Record<string, unknown>>;
+      ? db.prepare(`SELECT c.*, r.full_name AS repository_name FROM commits c LEFT JOIN repositories r ON r.id = c.repository_id WHERE LOWER(c.message) LIKE ? OR LOWER(c.hash) LIKE ? ORDER BY c.committed_at DESC LIMIT ?`).all(pattern, pattern, candidateLimit) as Array<Record<string, unknown>>
+      : db.prepare(`SELECT c.*, r.full_name AS repository_name FROM commits c LEFT JOIN repositories r ON r.id = c.repository_id ORDER BY c.committed_at DESC LIMIT ?`).all(candidateLimit) as Array<Record<string, unknown>>;
   for (const row of commitRows) {
     if (!matchesRepoFilter(parsed, row.repository_name ? String(row.repository_name) : null)) continue;
     if (!matchesTimeFilter(parsed, String(row.committed_at))) continue;
@@ -213,15 +249,20 @@ export function unifiedSearch(context: ServiceContext, parsed: ParsedSearch): Un
 
   const prIds = ftsIds(store, 'fts_prs', parsed);
   const prRows = prIds
-    ? db.prepare(`SELECT p.*, r.full_name AS repository_name FROM pull_requests p LEFT JOIN repositories r ON r.id = p.repository_id WHERE p.id IN (${inClause(prIds).sql}) ORDER BY p.updated_at DESC LIMIT ?`).all(...inClause(prIds).params, cap) as Array<Record<string, unknown>>
+    ? db.prepare(`SELECT p.*, r.full_name AS repository_name FROM pull_requests p LEFT JOIN repositories r ON r.id = p.repository_id WHERE p.id IN (${inClause(prIds).sql}) ORDER BY p.updated_at DESC LIMIT ?`).all(...inClause(prIds).params, candidateLimit) as Array<Record<string, unknown>>
     : hasText
-      ? db.prepare(`SELECT p.*, r.full_name AS repository_name FROM pull_requests p LEFT JOIN repositories r ON r.id = p.repository_id WHERE LOWER(p.title) LIKE ? OR CAST(p.number AS TEXT) LIKE ? ORDER BY p.updated_at DESC LIMIT ?`).all(pattern, pattern, cap) as Array<Record<string, unknown>>
-      : db.prepare(`SELECT p.*, r.full_name AS repository_name FROM pull_requests p LEFT JOIN repositories r ON r.id = p.repository_id ORDER BY p.updated_at DESC LIMIT ?`).all(cap) as Array<Record<string, unknown>>;
+      ? db.prepare(`SELECT p.*, r.full_name AS repository_name FROM pull_requests p LEFT JOIN repositories r ON r.id = p.repository_id WHERE LOWER(p.title) LIKE ? OR CAST(p.number AS TEXT) LIKE ? ORDER BY p.updated_at DESC LIMIT ?`).all(pattern, pattern, candidateLimit) as Array<Record<string, unknown>>
+      : db.prepare(`SELECT p.*, r.full_name AS repository_name FROM pull_requests p LEFT JOIN repositories r ON r.id = p.repository_id ORDER BY p.updated_at DESC LIMIT ?`).all(candidateLimit) as Array<Record<string, unknown>>;
   for (const row of prRows) {
     if (!matchesRepoFilter(parsed, row.repository_name ? String(row.repository_name) : null)) continue;
     if (parsed.type && !['pr', 'pull-request', 'pull_request'].includes(parsed.type)) continue;
     if (parsed.branch && String(row.source_branch || '') !== parsed.branch) continue;
     if (parsed.pr && String(row.number) !== parsed.pr) continue;
+    if (parsed.project) {
+      const repoPath = db.prepare('SELECT local_path FROM repositories WHERE id = ?').get(row.repository_id) as { local_path: string } | undefined;
+      const match = repoPath ? store.findProjectForPath(repoPath.local_path) : null;
+      if (!match || !matchesProjectFilter(parsed, match.name, match.id)) continue;
+    }
     if (!matchesTimeFilter(parsed, row.updated_at ? String(row.updated_at) : null)) continue;
     results.push({
       id: String(row.id), category: 'pull-request', timestamp: row.updated_at ? String(row.updated_at) : null,
@@ -234,7 +275,7 @@ export function unifiedSearch(context: ServiceContext, parsed: ParsedSearch): Un
 
   const sessionRows = db.prepare(
     `SELECT id, shell, started_at, ended_at, command_count FROM sessions ORDER BY started_at DESC LIMIT ?`,
-  ).all(cap) as Array<Record<string, unknown>>;
+  ).all(candidateLimit) as Array<Record<string, unknown>>;
   for (const row of sessionRows) {
     const text = `${row.id} ${row.shell}`;
     if (hasText && !text.toLowerCase().includes(parsed.terms.join(' ').toLowerCase())) continue;
@@ -251,11 +292,12 @@ export function unifiedSearch(context: ServiceContext, parsed: ParsedSearch): Un
 
   const branchRows = db.prepare(
     `SELECT b.*, r.full_name AS repository_name FROM branch_observations b LEFT JOIN repositories r ON r.id = b.repository_id ORDER BY b.last_seen_at DESC LIMIT ?`,
-  ).all(cap) as Array<Record<string, unknown>>;
+  ).all(candidateLimit) as Array<Record<string, unknown>>;
   for (const row of branchRows) {
     if (hasText && !String(row.branch).toLowerCase().includes(parsed.terms.join(' ').toLowerCase())) continue;
     if (parsed.branch && String(row.branch) !== parsed.branch) continue;
     if (parsed.type && parsed.type !== 'branch') continue;
+    if (!matchesTimeFilter(parsed, row.last_seen_at ? String(row.last_seen_at) : null)) continue;
     if (!matchesRepoFilter(parsed, row.repository_name ? String(row.repository_name) : null)) continue;
     results.push({
       id: String(row.id), category: 'branch', timestamp: String(row.last_seen_at),
@@ -267,7 +309,7 @@ export function unifiedSearch(context: ServiceContext, parsed: ParsedSearch): Un
 
   const fileRows = db.prepare(
     `SELECT f.*, p.name AS project_name FROM file_events f LEFT JOIN projects p ON p.id = f.project_id ORDER BY f.occurred_at DESC LIMIT ?`,
-  ).all(cap) as Array<Record<string, unknown>>;
+  ).all(candidateLimit) as Array<Record<string, unknown>>;
   for (const row of fileRows) {
     if (hasText && !String(row.path).toLowerCase().includes(parsed.terms.join(' ').toLowerCase())) continue;
     if (parsed.type && parsed.type !== 'file') continue;
@@ -288,7 +330,7 @@ export function unifiedSearch(context: ServiceContext, parsed: ParsedSearch): Un
       JOIN pull_requests p ON p.id = rv.pull_request_id
       LEFT JOIN repositories r ON r.id = p.repository_id
       ORDER BY rv.submitted_at DESC LIMIT ?`,
-  ).all(cap) as Array<Record<string, unknown>>;
+  ).all(candidateLimit) as Array<Record<string, unknown>>;
   for (const row of reviewRows) {
     const text = `${row.author || ''} ${row.state || ''} ${row.body || ''}`;
     if (hasText && !text.toLowerCase().includes(parsed.terms.join(' ').toLowerCase())) continue;
@@ -307,5 +349,5 @@ export function unifiedSearch(context: ServiceContext, parsed: ParsedSearch): Un
 
   return results
     .sort((a, b) => (b.timestamp || '').localeCompare(a.timestamp || ''))
-    .slice(0, cap);
+    .slice(0, candidateLimit);
 }
