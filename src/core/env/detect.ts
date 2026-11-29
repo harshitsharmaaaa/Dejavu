@@ -1,4 +1,4 @@
-import { execFileSync } from 'child_process';
+import { spawnSync } from 'child_process';
 import { existsSync } from 'fs';
 import { release } from 'os';
 import { getProfilePaths } from '../../shell/powershell.js';
@@ -31,9 +31,23 @@ export interface DetectedEnvironment {
   databaseExists: boolean;
 }
 
+/**
+ * Bounded, local-only process probe. `gh auth status` writes to stderr, so
+ * both streams are captured. A short timeout keeps environment detection
+ * from blocking CLI startup or tests on slow CI runners.
+ */
 function safeExec(cmd: string, args: string[]): string | null {
   try {
-    return execFileSync(cmd, args, { encoding: 'utf-8', stdio: ['pipe', 'pipe', 'ignore'], timeout: 3000 }).trim();
+    const result = spawnSync(cmd, args, {
+      encoding: 'utf-8',
+      timeout: 1500,
+      maxBuffer: 1024 * 256,
+      windowsHide: true,
+      env: { ...process.env, GH_NO_UPDATE_NOTIFIER: '1' },
+    });
+    if (result.error) return null;
+    const combined = `${result.stdout ?? ''}${result.stderr ?? ''}`.trim();
+    return combined.length > 0 ? combined : null;
   } catch {
     return null;
   }
@@ -81,14 +95,14 @@ export function detectEnvironment(): DetectedEnvironment {
   let ghUser: string | null = null;
 
   if (ghAvailable) {
-    const authStatus = safeExec('gh', ['auth', 'status']);
-    // gh auth status might exit 0 or stderr with logged in
-    const userQuery = safeExec('gh', ['api', 'user', '--jq', '.login']);
-    if (userQuery) {
+    // `gh auth status` is local. Parse it instead of calling `gh api user`,
+    // which performs a network request and made environment detection slow
+    // (and unreliable) on CI runners.
+    const authStatus = safeExec('gh', ['auth', 'status']) || '';
+    if (authStatus.toLowerCase().includes('logged in')) {
       ghAuthenticated = true;
-      ghUser = userQuery;
-    } else if (authStatus && authStatus.toLowerCase().includes('logged in')) {
-      ghAuthenticated = true;
+      const match = authStatus.match(/account\s+([^\s(-]+)/i);
+      ghUser = match?.[1] ?? null;
     }
   }
 
