@@ -15,6 +15,7 @@ export interface GitCommitInfo {
   message: string;
   author: string;
   authorAt: string;
+  committedAt: string;
 }
 
 export class GitCliClient {
@@ -55,13 +56,13 @@ export class GitCliClient {
   }
 
   async getCommits(repoPath: string, limit: number): Promise<GitCommitInfo[]> {
-    const { stdout } = await this.run(['log', '--format=%H%x09%an%x09%aI%x09%s', '-n', String(limit)], repoPath);
+    const { stdout } = await this.run(['log', '--format=%H%x09%an%x09%aI%x09%cI%x09%s', '-n', String(limit)], repoPath);
     const commits: GitCommitInfo[] = [];
     for (const line of stdout.split('\n')) {
       const trimmed = line.trim();
       if (!trimmed) continue;
-      const [hash, author, authorAt, ...messageParts] = trimmed.split('\t');
-      commits.push({ hash, author, authorAt, message: messageParts.join('\t') });
+      const [hash, author, authorAt, committedAt, ...messageParts] = trimmed.split('\t');
+      commits.push({ hash, author, authorAt, committedAt: committedAt || authorAt, message: messageParts.join('\t') });
     }
     return commits;
   }

@@ -168,6 +168,7 @@ export class GhCliGitHubClient implements GitHubClient {
         submittedAt: item.submitted_at,
         commitSha: item.commit_id || null,
         body: item.body || null,
+        url: null,
       }));
     } catch {
       return [];
@@ -221,6 +222,7 @@ export class GhCliGitHubClient implements GitHubClient {
           startedAt: item.startedAt || null,
           completedAt: item.completedAt || null,
           url: item.link || null,
+          commitSha: headSha || null,
         });
       }
       if (checks.length > 0) return checks;
@@ -257,6 +259,7 @@ export class GhCliGitHubClient implements GitHubClient {
             startedAt: run.started_at,
             completedAt: run.completed_at,
             url: run.html_url || null,
+            commitSha: headSha || null,
           });
         }
       } catch {

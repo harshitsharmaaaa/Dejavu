@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from 'fs';
+import { existsSync, readFileSync, statSync } from 'fs';
 import { join } from 'path';
 import { homedir } from 'os';
 import { createHash } from 'crypto';
@@ -33,6 +33,10 @@ export class PowerShellHistoryCollector {
     for (const filePath of paths) {
       if (!existsSync(filePath)) continue;
       try {
+        // PSReadLine history has no per-command timestamps. The file mtime is
+        // the best available bound, and is explicitly labelled as inferred so
+        // imported activity never claims a fabricated precise time.
+        const inferredAt = statSync(filePath).mtime.toISOString();
         const content = readFileSync(filePath, 'utf-8');
         for (const line of content.split(/\r?\n/)) {
           const trimmed = line.trim();
@@ -43,7 +47,8 @@ export class PowerShellHistoryCollector {
           commands.push({
             command: trimmed,
             cwd: null,
-            executedAt: new Date().toISOString(),
+            executedAt: inferredAt,
+            timestampKind: 'inferred',
             exitStatus: null,
             sessionId: 'historical',
             source: 'historical',

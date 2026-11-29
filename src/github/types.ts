@@ -29,6 +29,7 @@ export interface Review {
   submittedAt: string | null;
   commitSha?: string | null;
   body?: string | null;
+  url?: string | null;
 }
 
 export interface CheckRun {
@@ -40,6 +41,7 @@ export interface CheckRun {
   startedAt: string | null;
   completedAt: string | null;
   url?: string | null;
+  commitSha?: string | null;
 }
 
 export interface ListPRsOptions {
