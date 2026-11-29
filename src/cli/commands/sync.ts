@@ -31,7 +31,7 @@ export function registerSyncCommand(program: Command): void {
 
       console.log('Synchronizing DEJAVU intelligence...\n');
 
-      withStore(async (store) => {
+      await withStore(async (store) => {
         // 1. Ingest PowerShell events
         if (doIngest) {
           console.log('[1] Ingesting terminal events from spool...');
@@ -84,7 +84,7 @@ export function registerSyncCommand(program: Command): void {
                 }
 
                 for (const c of commits) {
-                  store.upsertCommit(repoId, c.hash, c.message, c.author, c.authorAt);
+                  store.upsertCommit(repoId, c.hash, c.message, c.author, c.authorAt, c.committedAt);
                   newCommits++;
                 }
               } catch {
