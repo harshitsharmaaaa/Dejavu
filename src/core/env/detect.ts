@@ -17,7 +17,6 @@ export interface DetectedEnvironment {
   osRelease: string;
   isWindows: boolean;
   nodeVersion: string;
-  npmVersion: string | null;
   shell: string;
   powershell: PowerShellInfo;
   terminal: 'windows-terminal' | 'conhost' | 'unknown';
@@ -58,7 +57,7 @@ export function detectEnvironment(): DetectedEnvironment {
   const os = isWindows ? 'windows' : (process.platform as 'linux' | 'darwin');
   const osRelease = release();
   const nodeVersion = process.version;
-  const npmVersion = safeExec('npm', ['--version']);
+  // npm is an install-time tool only. DEJAVU does not invoke it at runtime.
 
   const terminal = (process.env.WT_SESSION || process.env.TERM_PROGRAM === 'vscode')
     ? 'windows-terminal'
@@ -102,7 +101,9 @@ export function detectEnvironment(): DetectedEnvironment {
     if (authStatus.toLowerCase().includes('logged in')) {
       ghAuthenticated = true;
       const match = authStatus.match(/account\s+([^\s(-]+)/i);
-      ghUser = match?.[1] ?? null;
+      const candidate = match?.[1];
+      // Never report "@null" or an empty marker when gh's output has no username.
+      ghUser = candidate && candidate !== 'null' && candidate !== 'Log' ? candidate : null;
     }
   }
 
@@ -115,7 +116,6 @@ export function detectEnvironment(): DetectedEnvironment {
     osRelease,
     isWindows,
     nodeVersion,
-    npmVersion,
     shell,
     powershell,
     terminal,

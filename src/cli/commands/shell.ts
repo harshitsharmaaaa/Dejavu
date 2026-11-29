@@ -3,6 +3,7 @@ import {
   disableShellIntegration,
   enableShellIntegration,
   getShellStatus,
+  isPowerShellAvailable,
   pauseShellTracking,
   resumeShellTracking,
 } from '../../shell/powershell.js';
@@ -18,6 +19,11 @@ export function registerShellCommand(program: Command): void {
     .command('enable')
     .description('Enable PowerShell activity tracking.')
     .action(async () => {
+      if (process.platform !== 'win32' || !isPowerShellAvailable()) {
+        console.log('PowerShell tracking is unavailable on this machine; no profile was changed.');
+        console.log('DEJAVU is Windows-only and requires Windows PowerShell 5.1 or PowerShell 7 for continuous tracking.');
+        return;
+      }
       const result = enableShellIntegration();
       console.log('PowerShell integration enabled.');
       console.log('Module: ' + result.modulePath);
