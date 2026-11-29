@@ -218,16 +218,20 @@ describe('v0.3 shared intelligence services', () => {
     expect(context.prs.length).toBe(1);
   });
 
-  it('records GitHub sync checkpoints and skips unchanged PRs incrementally', async () => {
+  it('records GitHub checkpoints and keeps repeated sync idempotent', async () => {
     const client = new MockGitHubClient();
     const first = await syncGitHub(client, h.store);
     expect(first.errors.length).toBe(0);
     const checkpoint = h.store.getSyncCheckpoint('github_sync');
     expect(checkpoint?.status).toBe('ok');
     expect(checkpoint?.cursor).toBeTruthy();
+    // Reviews/checks must be re-fetched even when PR.updated_at is unchanged:
+    // GitHub can add a review without changing that field. Idempotent upserts
+    // keep row counts stable.
     const second = await syncGitHub(client, h.store, { since: '2026-11-29T00:00:00.000Z' });
-    expect(second.skipped).toBe(1);
-    expect(second.reviewsSynced).toBe(0);
+    expect(second.reviewsSynced).toBe(1);
+    expect(h.store.count('reviews')).toBe(1);
+    expect(h.store.count('activity_events')).toBe(2);
   });
 
   it('finds stored ancestor projects from a descendant file path', () => {
@@ -251,6 +255,21 @@ describe('v0.3 shared intelligence services', () => {
     const applied = runCleanup(h.context, { confirm: true, olderThanDays: 7 });
     expect(applied.removed.terminal_commands).toBe(1);
     expect(h.store.count('terminal_commands')).toBe(0);
+  });
+
+  it('keeps review identity stable and updates metadata on repeated sync', async () => {
+    const client = new MockGitHubClient();
+    client.reviews = [
+      { id: '9001', pullRequestId: 'acme/backstage:36966', author: 'a', state: 'COMMENTED', submittedAt: '2026-11-28T09:20:00.000Z', commitSha: null, url: null },
+      { id: '9002', pullRequestId: 'acme/backstage:36966', author: 'b', state: 'APPROVED', submittedAt: '2026-11-28T09:25:00.000Z', commitSha: null, url: null },
+    ];
+    await syncGitHub(client, h.store);
+    expect(h.store.count('reviews')).toBe(2);
+    expect(h.store.listReviews().find((review) => review.id === '9001')?.state).toBe('COMMENTED');
+    client.reviews[0].state = 'CHANGES_REQUESTED';
+    await syncGitHub(client, h.store);
+    expect(h.store.count('reviews')).toBe(2);
+    expect(h.store.listReviews().find((review) => review.id === '9001')?.state).toBe('CHANGES_REQUESTED');
   });
 
   it('preserves failed-check counts when check lookup is unavailable', async () => {

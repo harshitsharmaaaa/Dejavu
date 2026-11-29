@@ -96,6 +96,28 @@ describe('TUI data accuracy', () => {
     expect(user?.isAdmin).toBe(false);
   });
 
+  it('enriches distinct review events without multiplying timeline rows', () => {
+    const db = openDatabase();
+    const store = new Store(db);
+    const prId = (db.prepare('SELECT id FROM pull_requests WHERE number = 5').get() as { id: string }).id;
+    const at = new Date('2026-01-02T12:40:00.000Z').toISOString();
+    for (const [id, state] of [['1001', 'COMMENTED'], ['1002', 'APPROVED']] as const) {
+      store.upsertReview({ id, pullRequestId: prId, author: 'reviewer', state, submittedAt: at, url: null });
+      store.insertEvent({
+        id: 'evt:rev:' + id, type: 'pr_review', occurredAt: at, projectId: null,
+        repositoryId: null, branch: 'fix/crash', commitId: null, prId: '5',
+        sessionId: null, source: 'github', association: 'verified', confidence: 1,
+      });
+    }
+    db.close();
+    const events = loadSnapshot().events.filter((event) => event.type === 'pr_review');
+    const enriched = events.filter((event) => event.reviewState !== null);
+    expect(enriched).toHaveLength(2);
+    expect(new Set(enriched.map((event) => event.reviewState)).size).toBe(2);
+    for (const event of enriched) expect(event.prNumber).toBe('5');
+    expect(loadSnapshot().events.filter((event) => event.id === 'evt:rev:1001')).toHaveLength(1);
+  });
+
   it('uses explicit unknown states in the empty snapshot', () => {
     const empty = emptySnapshot();
     expect(empty.health.database).toBe('unknown');
