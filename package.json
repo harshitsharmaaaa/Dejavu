@@ -3,6 +3,12 @@
   "version": "0.3.1",
   "description": "Local-first developer activity intelligence for Windows.",
   "type": "module",
+  "os": [
+    "win32"
+  ],
+  "cpu": [
+    "x64"
+  ],
   "main": "./dist/index.js",
   "bin": {
     "dejavu": "./dist/index.js"

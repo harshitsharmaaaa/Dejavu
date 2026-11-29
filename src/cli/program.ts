@@ -1,4 +1,5 @@
 import { Command } from 'commander';
+import { assertSupportedPlatform } from '../core/platform.js';
 import { VERSION } from '../core/version.js';
 import { startDashboard } from '../tui/app.js';
 import { registerInitCommand } from './commands/init.js';
@@ -58,6 +59,8 @@ export function buildProgram(): Command {
 }
 
 export async function runCli(argv: string[]): Promise<void> {
+  // Fail before onboarding, database access or profile edits on unsupported OSes.
+  assertSupportedPlatform();
   if (argv.length === 0) {
     startDashboard();
     return;
