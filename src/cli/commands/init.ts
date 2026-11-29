@@ -63,7 +63,14 @@ export async function runInit(options: InitOptions = {}): Promise<void> {
   if (isInteractive) {
     console.log('\n[STEP 2/10] Configuration & Permissions:');
     console.log('  DEJAVU operates strictly local-first. No activity or code leaves your machine.');
-    console.log('  It collects shell command history, git commits/branches, and GitHub pull requests.');
+    console.log('  Before any continuous tracking is enabled, here is what it collects:');
+    console.log('    - Shell command text (redacted), working directory and session identifiers');
+    console.log('    - Read-only Git branch, commit, remote and working-tree observations');
+    console.log('    - File paths and change types when file monitoring is enabled (never file contents)');
+    console.log('    - GitHub PR, review and CI check metadata through the authenticated gh CLI');
+    console.log('  It never collects terminal output, stores tokens, or executes imported commands.');
+    console.log('  Shell profile edits are marker-guarded, backed up and reversible with `dejavu shell disable`.');
+    console.log('  File monitoring is off by default; enable it explicitly with `dejavu config --set tracking.fileMonitoring true --yes`.');
 
     if (!options.enableShell && !options.skipShell) {
       const answer = await promptUser('  Enable continuous PowerShell terminal tracking? [y/N]: ', 'n');
@@ -169,7 +176,7 @@ export async function runInit(options: InitOptions = {}): Promise<void> {
         }
 
         for (const commit of commits) {
-          store.upsertCommit(repositoryId, commit.hash, commit.message, commit.author, commit.authorAt);
+          store.upsertCommit(repositoryId, commit.hash, commit.message, commit.author, commit.authorAt, commit.committedAt);
           commitsIndexed++;
         }
       } catch (err) {
@@ -269,7 +276,7 @@ export async function runInit(options: InitOptions = {}): Promise<void> {
 
   console.log('\nCONTINUOUS TRACKING');
   console.log(`  PowerShell integration:    ${trackingStatus}`);
-  console.log(`  File monitoring:           AVAILABLE (use \`dejavu sync\`)`);
+  console.log(`  File monitoring:           ${config.tracking.fileMonitoring ? 'ENABLED' : 'OFF (enable explicitly with dejavu config)'}`);
 
   console.log('\nDATABASE');
   console.log(`  Location:                  ${env.databasePath}`);

@@ -1,27 +1,38 @@
 import { Command } from 'commander';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'fs';
+import { mkdirSync, writeFileSync } from 'fs';
 import { join } from 'path';
-import { getAppDataDir, getDatabasePath } from '../../core/paths/paths.js';
+import { withServices } from '../../services/context.js';
+import { buildReportData, renderReport, type ReportFormat } from '../../services/reports.js';
+import { backupDatabase } from '../../services/database.js';
+import { getAppDataDir } from '../../core/paths/paths.js';
+
+const FORMATS: ReportFormat[] = ['markdown', 'json', 'csv'];
 
 export function registerExportCommand(program: Command): void {
   program
     .command('export')
-    .description('Export local database to a JSON snapshot.')
+    .description('Export a redacted report, or a WAL-safe database backup.')
+    .option('--format <format>', 'markdown, json or csv (default: markdown).')
     .option('--output <path>', 'Output file path.')
-    .action(async (options: { output?: string }) => {
-      const dbPath = getDatabasePath();
-      if (!existsSync(dbPath)) {
-        console.log('No local database found. Run `dejavu init` first.');
-        return;
-      }
-      const output = options.output || join(getAppDataDir(), 'dejavu-export.json');
-      mkdirSync(join(output, '..'), { recursive: true });
-      const snapshot = {
-        exportedAt: new Date().toISOString(),
-        note: 'Local DEJAVU snapshot. Contains sensitive development history; store securely.',
-        database: readFileSync(dbPath).toString('base64'),
-      };
-      writeFileSync(output, JSON.stringify(snapshot, null, 2), 'utf-8');
-      console.log('Exported snapshot to ' + output);
+    .option('--weekly', 'Use the current week for reports.')
+    .option('--backup', 'Create a WAL-safe database backup with metadata instead of a report.')
+    .action(async (options: { format?: string; output?: string; weekly?: boolean; backup?: boolean }) => {
+      await withServices(async (context) => {
+        if (options.backup) {
+          const output = options.output || join(getAppDataDir(), 'backups', `dejavu-${Date.now()}.db`);
+          mkdirSync(join(output, '..'), { recursive: true });
+          const result = await backupDatabase(context.db, output, context);
+          console.log(`Backup: ${result.databasePath}`);
+          console.log(`Metadata: ${result.metadataPath}`);
+          console.log('Use `dejavu restore <file>` to validate and restore it.');
+          return;
+        }
+        const format = (FORMATS.includes((options.format || 'markdown') as ReportFormat) ? options.format : 'markdown') as ReportFormat;
+        const output = options.output || join(getAppDataDir(), 'exports', `dejavu-report-${Date.now()}.${format === 'markdown' ? 'md' : format}`);
+        mkdirSync(join(output, '..'), { recursive: true });
+        const data = buildReportData(context, { range: options.weekly ? 'week' : 'day' });
+        writeFileSync(output, renderReport(data, format), 'utf-8');
+        console.log(`Export written to ${output} (${format}, redacted).`);
+      });
     });
 }
