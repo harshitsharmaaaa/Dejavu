@@ -14,7 +14,7 @@ export function registerTimelineCommand(program: Command): void {
     .option('--session <id>', 'Filter by session ID.')
     .option('--pr <number>', 'Filter by pull request number.')
     .action(async (options: Record<string, string>) => {
-      withStore((store) => {
+      await withStore((store) => {
         let projectIdFilter: string | undefined = undefined;
         if (options.project) {
           const needle = options.project.toLowerCase();
