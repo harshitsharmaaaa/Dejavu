@@ -4,6 +4,18 @@ import { nowUTC } from '../time/time.js';
 import type { PullRequest } from '../../github/types.js';
 import type { RawCommandEvent } from '../../sources/types.js';
 
+/**
+ * All timestamps are stored as canonical UTC ISO strings. Collectors emit a
+ * mix of offsets (Git %cI, .NET "o", GitHub Z), and comparing those strings
+ * directly produces wrong day/week windows. Normalize at the persistence
+ * boundary so every query and briefing uses the same representation.
+ */
+function utc(value: string | null | undefined): string | null {
+  if (value === null || value === undefined || value === '') return null;
+  const parsed = new Date(value);
+  return Number.isNaN(parsed.getTime()) ? value : parsed.toISOString();
+}
+
 export interface ActivityEventInput {
   id?: string;
   type: string;
@@ -62,9 +74,25 @@ export class Store {
     return id;
   }
 
+  private pathCandidates<T extends { path: string }>(table: 'projects' | 'repositories', filePathOrDir: string): T[] {
+    const normalized = filePathOrDir.replace(/\\/g, '/').toLowerCase();
+    const column = table === 'projects' ? 'path' : 'local_path';
+    // Select stored ANCESTORS of the input (not descendants). substr-based
+    // comparison avoids LIKE wildcards in paths that contain % or _.
+    return this.db.prepare(
+      `SELECT * FROM (
+         SELECT *, lower(replace(${column}, '\\', '/')) AS normalized_path FROM ${table}
+       )
+        WHERE normalized_path = ?
+           OR (substr(?, 1, length(normalized_path)) = normalized_path
+               AND substr(?, length(normalized_path) + 1, 1) = '/')
+        LIMIT 500`,
+    ).all(normalized, normalized, normalized) as T[];
+  }
+
   findProjectForPath(filePathOrDir: string): { id: string; path: string; name: string } | null {
     const normalized = filePathOrDir.replace(/\\/g, '/').toLowerCase();
-    const projects = this.listProjects();
+    const projects = this.pathCandidates<{ id: string; path: string; name: string }>('projects', filePathOrDir);
     let bestMatch: { id: string; path: string; name: string } | null = null;
     let longestPathLen = -1;
 
@@ -80,14 +108,19 @@ export class Store {
     return bestMatch;
   }
 
-  findRepositoryForPath(filePathOrDir: string): { id: string; fullName: string; localPath: string } | null {
+  findRepositoryForPath(filePathOrDir: string): { id: string; fullName: string; localPath: string; remoteUrl: string | null } | null {
     const normalized = filePathOrDir.replace(/\\/g, '/').toLowerCase();
-    const repos = this.db.prepare('SELECT id, full_name, local_path FROM repositories').all() as Array<{
-      id: string;
-      full_name: string;
-      local_path: string;
-    }>;
-    let bestMatch: { id: string; fullName: string; localPath: string } | null = null;
+    const repos = this.db.prepare(
+      `SELECT id, full_name, local_path, remote_url FROM (
+         SELECT id, full_name, local_path, remote_url,
+                lower(replace(local_path, '\\', '/')) AS normalized_path FROM repositories
+       )
+        WHERE normalized_path = ?
+           OR (substr(?, 1, length(normalized_path)) = normalized_path
+               AND substr(?, length(normalized_path) + 1, 1) = '/')
+        LIMIT 500`,
+    ).all(normalized, normalized, normalized) as Array<{ id: string; full_name: string; local_path: string; remote_url: string | null }>;
+    let bestMatch: { id: string; fullName: string; localPath: string; remoteUrl: string | null } | null = null;
     let longestPathLen = -1;
 
     for (const repo of repos) {
@@ -95,7 +128,7 @@ export class Store {
       if (normalized === repoPath || normalized.startsWith(repoPath + '/')) {
         if (repoPath.length > longestPathLen) {
           longestPathLen = repoPath.length;
-          bestMatch = { id: repo.id, fullName: repo.full_name, localPath: repo.local_path };
+          bestMatch = { id: repo.id, fullName: repo.full_name, localPath: repo.local_path, remoteUrl: repo.remote_url };
         }
       }
     }
@@ -123,13 +156,21 @@ export class Store {
     return id;
   }
 
-  upsertCommit(repositoryId: string, hash: string, message: string, author: string, authorAt: string): void {
+  upsertCommit(
+    repositoryId: string,
+    hash: string,
+    message: string,
+    author: string,
+    authorAt: string,
+    committedAt: string = authorAt,
+  ): void {
     const id = repositoryId + ':' + hash;
     this.db.prepare(
       `INSERT INTO commits (id, repository_id, hash, message, author, author_at, committed_at)
        VALUES (?, ?, ?, ?, ?, ?, ?)
-       ON CONFLICT(id) DO UPDATE SET message = excluded.message, author = excluded.author, author_at = excluded.author_at`,
-    ).run(id, repositoryId, hash, message, author, authorAt, authorAt);
+       ON CONFLICT(id) DO UPDATE SET message = excluded.message, author = excluded.author,
+         author_at = excluded.author_at, committed_at = excluded.committed_at`,
+    ).run(id, repositoryId, hash, message, author, utc(authorAt), utc(committedAt));
   }
 
   upsertBranchObservation(repositoryId: string, branch: string, seenAt: string): void {
@@ -138,7 +179,7 @@ export class Store {
       `INSERT INTO branch_observations (id, repository_id, branch, first_seen_at, last_seen_at, last_event_at)
        VALUES (?, ?, ?, ?, ?, ?)
        ON CONFLICT(id) DO UPDATE SET last_seen_at = excluded.last_seen_at, last_event_at = excluded.last_event_at`,
-    ).run(id, repositoryId, branch, seenAt, seenAt, seenAt);
+    ).run(id, repositoryId, branch, utc(seenAt), utc(seenAt), utc(seenAt));
   }
 
   insertEvent(input: ActivityEventInput): string {
@@ -154,7 +195,7 @@ export class Store {
          branch = COALESCE(excluded.branch, activity_events.branch),
          confidence = excluded.confidence`,
     ).run(
-      id, input.type, input.occurredAt, input.projectId, input.repositoryId, input.branch,
+      id, input.type, utc(input.occurredAt), input.projectId, input.repositoryId, input.branch,
       input.commitId, input.prId, input.sessionId, input.source, input.association,
       input.confidence, nowUTC().toISOString(), input.syncStatus || 'fresh',
     );
@@ -167,11 +208,11 @@ export class Store {
        VALUES (?, ?, ?, ?, 0)
        ON CONFLICT(id) DO UPDATE SET
          ended_at = COALESCE(excluded.ended_at, sessions.ended_at)`,
-    ).run(id, shell, startedAt, endedAt);
+    ).run(id, shell, utc(startedAt), utc(endedAt));
   }
 
   endSession(id: string, endedAt: string): void {
-    this.db.prepare('UPDATE sessions SET ended_at = ? WHERE id = ?').run(endedAt, id);
+    this.db.prepare('UPDATE sessions SET ended_at = ? WHERE id = ?').run(utc(endedAt), id);
   }
 
   incrementSessionCommandCount(sessionId: string): void {
@@ -193,18 +234,25 @@ export class Store {
     // Ensure session exists
     const existingSession = this.db.prepare('SELECT id FROM sessions WHERE id = ?').get(sessionId);
     if (!existingSession) {
-      this.upsertSession(sessionId, 'powershell', event.executedAt);
+      this.upsertSession(sessionId, 'powershell', utc(event.executedAt) || event.executedAt);
     }
 
+    // Re-importing the same command must not inflate session command counts.
+    // The counter is derived data, so only increment it on a genuine insert.
+    const alreadyExists = this.db.prepare('SELECT id FROM terminal_commands WHERE id = ?').get(id);
+
     this.db.prepare(
-      `INSERT INTO terminal_commands (id, session_id, command, cwd, executed_at, exit_status, source, redacted, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)
+      `INSERT INTO terminal_commands (id, session_id, command, cwd, executed_at, exit_status, source, redacted, created_at, timestamp_kind)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
        ON CONFLICT(id) DO UPDATE SET
          exit_status = COALESCE(excluded.exit_status, terminal_commands.exit_status),
          cwd = COALESCE(excluded.cwd, terminal_commands.cwd)`,
-    ).run(id, sessionId, event.command, event.cwd, event.executedAt, event.exitStatus, event.source, nowUTC().toISOString());
+    ).run(
+      id, sessionId, event.command, event.cwd, utc(event.executedAt), event.exitStatus,
+      event.source, nowUTC().toISOString(), event.timestampKind || 'observed',
+    );
 
-    this.incrementSessionCommandCount(sessionId);
+    if (!alreadyExists) this.incrementSessionCommandCount(sessionId);
     return id;
   }
 
@@ -255,22 +303,24 @@ export class Store {
          pending_checks = excluded.pending_checks, last_sync_at = excluded.last_sync_at`,
     ).run(
       id, repositoryId, pr.number, pr.title, pr.state, pr.author, pr.sourceBranch,
-      pr.targetBranch, pr.url, pr.createdAt, pr.updatedAt, pr.mergedAt, pr.closedAt,
+      pr.targetBranch, pr.url, utc(pr.createdAt), utc(pr.updatedAt), utc(pr.mergedAt), utc(pr.closedAt),
       pr.reviewDecision, pr.failedChecks, pr.pendingChecks, nowUTC().toISOString(),
     );
     pr.repositoryId = repositoryId;
     return id;
   }
 
-  upsertReview(review: { id: string; pullRequestId: string; author: string | null; state: string; submittedAt: string | null }): void {
+  upsertReview(review: { id: string; pullRequestId: string; author: string | null; state: string; submittedAt: string | null; url?: string | null; body?: string | null }): void {
     this.db.prepare(
-      `INSERT INTO reviews (id, pull_request_id, author, state, submitted_at)
-       VALUES (?, ?, ?, ?, ?)
+      `INSERT INTO reviews (id, pull_request_id, author, state, submitted_at, url, body)
+       VALUES (?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(id) DO UPDATE SET
          author = excluded.author,
          state = excluded.state,
-         submitted_at = excluded.submitted_at`,
-    ).run(review.id, review.pullRequestId, review.author, review.state, review.submittedAt);
+         submitted_at = excluded.submitted_at,
+         url = excluded.url,
+         body = excluded.body`,
+    ).run(review.id, review.pullRequestId, review.author, review.state, utc(review.submittedAt), review.url ?? null, review.body ?? null);
   }
 
   listReviews(pullRequestId?: string): Array<Record<string, unknown>> {
@@ -279,17 +329,22 @@ export class Store {
       : this.db.prepare('SELECT * FROM reviews ORDER BY submitted_at DESC').all() as Array<Record<string, unknown>>;
   }
 
-  upsertCheckRun(checkRun: { id: string; pullRequestId: string; name: string | null; status: string | null; conclusion: string | null; startedAt: string | null; completedAt: string | null }): void {
+  upsertCheckRun(checkRun: { id: string; pullRequestId: string; name: string | null; status: string | null; conclusion: string | null; startedAt: string | null; completedAt: string | null; url?: string | null; commitSha?: string | null }): void {
     this.db.prepare(
-      `INSERT INTO check_runs (id, pull_request_id, name, status, conclusion, started_at, completed_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?)
+      `INSERT INTO check_runs (id, pull_request_id, name, status, conclusion, started_at, completed_at, url, commit_sha)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(id) DO UPDATE SET
          name = excluded.name,
          status = excluded.status,
          conclusion = excluded.conclusion,
          started_at = excluded.started_at,
-         completed_at = excluded.completed_at`,
-    ).run(checkRun.id, checkRun.pullRequestId, checkRun.name, checkRun.status, checkRun.conclusion, checkRun.startedAt, checkRun.completedAt);
+         completed_at = excluded.completed_at,
+         url = excluded.url,
+         commit_sha = excluded.commit_sha`,
+    ).run(
+      checkRun.id, checkRun.pullRequestId, checkRun.name, checkRun.status, checkRun.conclusion,
+      utc(checkRun.startedAt), utc(checkRun.completedAt), checkRun.url ?? null, checkRun.commitSha ?? null,
+    );
   }
 
   listCheckRuns(pullRequestId?: string): Array<Record<string, unknown>> {
@@ -304,7 +359,7 @@ export class Store {
       `INSERT INTO file_events (id, project_id, path, event_type, occurred_at, session_id, source)
        VALUES (?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(id) DO NOTHING`,
-    ).run(id, event.projectId, event.path, event.eventType, event.occurredAt, event.sessionId || null, event.source || 'file_system');
+    ).run(id, event.projectId, event.path, event.eventType, utc(event.occurredAt), event.sessionId || null, event.source || 'file_system');
     return id;
   }
 
@@ -338,7 +393,7 @@ export class Store {
          last_line = excluded.last_line,
          last_event_at = excluded.last_event_at,
          updated_at = excluded.updated_at`,
-    ).run(source, filePath, lastByteOffset, lastLine, lastEventAt, now);
+    ).run(source, filePath, lastByteOffset, lastLine, utc(lastEventAt), now);
   }
 
   getSyncMetadata(key: string): { key: string; value: string; updatedAt: string } | null {
@@ -452,6 +507,113 @@ export class Store {
     return repositoryId
       ? this.db.prepare('SELECT * FROM commits WHERE repository_id = ? ORDER BY committed_at DESC LIMIT ' + capped).all(repositoryId) as Array<Record<string, unknown>>
       : this.db.prepare('SELECT * FROM commits ORDER BY committed_at DESC LIMIT ' + capped).all() as Array<Record<string, unknown>>;
+  }
+
+  // ---- v0.3 persistence helpers -------------------------------------------
+
+  upsertGitStatusObservation(observation: {
+    repositoryId: string; branch: string | null; headSha: string | null;
+    stagedCount: number; unstagedCount: number; untrackedCount: number;
+    ahead: number; behind: number; upstream: string | null; remote: string | null;
+    isDetached: boolean; observedAt: string; source?: string; confidence?: number;
+  }): string {
+    const id = 'gs:' + observation.repositoryId + ':' + observation.observedAt;
+    this.db.prepare(
+      `INSERT INTO git_status_observations
+        (id, repository_id, branch, head_sha, staged_count, unstaged_count, untracked_count,
+         ahead, behind, upstream, remote, is_detached, observed_at, source, confidence)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET
+         staged_count = excluded.staged_count, unstaged_count = excluded.unstaged_count,
+         untracked_count = excluded.untracked_count, ahead = excluded.ahead,
+         behind = excluded.behind, upstream = excluded.upstream, remote = excluded.remote`,
+    ).run(
+      id, observation.repositoryId, observation.branch, observation.headSha,
+      observation.stagedCount, observation.unstagedCount, observation.untrackedCount,
+      observation.ahead, observation.behind, observation.upstream, observation.remote,
+      observation.isDetached ? 1 : 0, utc(observation.observedAt),
+      observation.source || 'git', observation.confidence ?? 1,
+    );
+    return id;
+  }
+
+  listGitStatusObservations(repositoryId?: string, limit = 50): Array<Record<string, unknown>> {
+    const capped = Math.max(1, Math.min(500, limit));
+    return repositoryId
+      ? this.db.prepare('SELECT * FROM git_status_observations WHERE repository_id = ? ORDER BY observed_at DESC LIMIT ' + capped).all(repositoryId) as Array<Record<string, unknown>>
+      : this.db.prepare('SELECT * FROM git_status_observations ORDER BY observed_at DESC LIMIT ' + capped).all() as Array<Record<string, unknown>>;
+  }
+
+  getSyncCheckpoint(source: string): Record<string, unknown> | null {
+    return (this.db.prepare('SELECT * FROM sync_checkpoints WHERE source = ?').get(source) as Record<string, unknown>) ?? null;
+  }
+
+  setSyncCheckpoint(checkpoint: {
+    source: string; lastAttemptAt?: string | null; lastSuccessAt?: string | null;
+    status: string; message?: string | null; cursor?: string | null; itemCount?: number;
+  }): void {
+    this.db.prepare(
+      `INSERT INTO sync_checkpoints
+        (source, last_attempt_at, last_success_at, status, message, cursor, item_count, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(source) DO UPDATE SET
+         last_attempt_at = excluded.last_attempt_at,
+         last_success_at = COALESCE(excluded.last_success_at, sync_checkpoints.last_success_at),
+         status = excluded.status, message = excluded.message,
+         cursor = COALESCE(excluded.cursor, sync_checkpoints.cursor),
+         item_count = excluded.item_count, updated_at = excluded.updated_at`,
+    ).run(
+      checkpoint.source, checkpoint.lastAttemptAt ?? null, checkpoint.lastSuccessAt ?? null,
+      checkpoint.status, checkpoint.message ?? null, checkpoint.cursor ?? null,
+      checkpoint.itemCount ?? 0, nowUTC().toISOString(),
+    );
+  }
+
+  countInRange(table: string, column: string, from: string, to: string): number {
+    const allowed = new Set([
+      'activity_events:occurred_at', 'terminal_commands:executed_at', 'file_events:occurred_at',
+      'commits:committed_at', 'sessions:started_at', 'reviews:submitted_at', 'pull_requests:updated_at',
+    ]);
+    const key = table + ':' + column;
+    if (!allowed.has(key)) throw new Error('Unsupported range query: ' + key);
+    const row = this.db.prepare(`SELECT COUNT(*) AS count FROM ${table} WHERE ${column} >= ? AND ${column} <= ?`).get(from, to) as { count: number };
+    return row.count;
+  }
+
+  findProjectsByName(name: string, limit = 20): Array<{ id: string; path: string; name: string; last_activity_at: string | null }> {
+    const needle = '%' + name.replace(/[\\%_]/g, (c) => (c === '\\' ? '\\\\' : c === '%' ? '\\%' : '\\_')) + '%';
+    return this.db.prepare(
+      `SELECT id, path, name, last_activity_at FROM projects
+        WHERE name LIKE ? ESCAPE '\\' OR path LIKE ? ESCAPE '\\'
+        ORDER BY last_activity_at DESC LIMIT ?`,
+    ).all(needle, needle, Math.max(1, Math.min(100, limit))) as Array<{ id: string; path: string; name: string; last_activity_at: string | null }>;
+  }
+
+  listReviewsSince(since: string, limit = 500): Array<Record<string, unknown>> {
+    return this.db.prepare('SELECT * FROM reviews WHERE submitted_at >= ? ORDER BY submitted_at DESC LIMIT ?').all(since, Math.max(1, Math.min(1000, limit))) as Array<Record<string, unknown>>;
+  }
+
+  listCheckRunsSince(since: string, limit = 1000): Array<Record<string, unknown>> {
+    return this.db.prepare('SELECT * FROM check_runs WHERE (completed_at >= ? OR started_at >= ?) ORDER BY COALESCE(completed_at, started_at) DESC LIMIT ?').all(since, since, Math.max(1, Math.min(2000, limit))) as Array<Record<string, unknown>>;
+  }
+
+  hasFts5(): boolean {
+    try {
+      const row = this.db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'fts_events'").get();
+      return row !== undefined;
+    } catch {
+      return false;
+    }
+  }
+
+  ftsSearch(table: 'fts_events' | 'fts_commands' | 'fts_projects' | 'fts_commits' | 'fts_prs', query: string, limit: number): Array<Record<string, unknown>> {
+    // Quote a plain term as a prefix phrase. Parameterized, never concatenated.
+    const safe = '"' + query.replace(/"/g, '""') + '"*';
+    return this.ftsMatch(table, safe, limit);
+  }
+
+  ftsMatch(table: 'fts_events' | 'fts_commands' | 'fts_projects' | 'fts_commits' | 'fts_prs', expression: string, limit: number): Array<Record<string, unknown>> {
+    return this.db.prepare(`SELECT * FROM ${table} WHERE ${table} MATCH ? ORDER BY rowid DESC LIMIT ?`).all(expression, Math.max(1, Math.min(1000, limit))) as Array<Record<string, unknown>>;
   }
 
   search(query: string): Array<Record<string, unknown>> {

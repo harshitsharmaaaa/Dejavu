@@ -25,6 +25,11 @@ export function resultCategoryLabel(result: SearchResult): string {
     case 'pull-request': return 'PR';
     case 'project': return 'PROJECT';
     case 'commit': return 'COMMIT';
+    case 'session': return 'SESSION';
+    case 'branch': return 'BRANCH';
+    case 'file': return 'FILE';
+    case 'review': return 'REVIEW';
+    case 'repository': return 'REPO';
     default: return 'EVENT';
   }
 }

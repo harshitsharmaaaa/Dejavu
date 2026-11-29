@@ -18,6 +18,11 @@ export const NAV_ITEMS: NavItem[] = [
   { id: 'timeline', label: 'Timeline', short: 'TL', digit: '5', group: 'workspace' },
   { id: 'search', label: 'Search', short: 'SE', digit: '6', group: 'workspace' },
   { id: 'sessions', label: 'Sessions', short: 'SS', digit: '7', group: 'workspace' },
+  { id: 'briefing', label: 'Briefing', short: 'BR', digit: 'b', group: 'workspace' },
+  { id: 'attention', label: 'Attention', short: 'AT', digit: 'a', group: 'workspace' },
+  { id: 'contributions', label: 'Contributions', short: 'CT', digit: 'c', group: 'workspace' },
+  { id: 'privacy', label: 'Privacy', short: 'PV', digit: 'v', group: 'system' },
+  { id: 'database', label: 'Database', short: 'DB', digit: 'd', group: 'system' },
   { id: 'settings', label: 'Settings', short: 'ST', digit: '8', group: 'system' },
   { id: 'diagnostics', label: 'Diagnostics', short: 'DG', digit: '9', group: 'system' },
 ];

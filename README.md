@@ -1,191 +1,121 @@
-# DEJAVU (v0.2.0)
+# DEJAVU
 
-**DEJAVU** is a local-first developer activity intelligence system for Windows.
+**Local-first developer activity intelligence for Windows.**
 
-It continuously tracks and correlates *what you worked on*, *where you worked*, and *what happened* across your terminal, Git repositories, pull requests, and files — answering questions like *"What was I working on yesterday?"* without digging through raw logs.
+DEJAVU is your developer memory. It reconstructs, organizes and connects your terminal sessions, projects, Git activity and GitHub pull requests so you can answer: *what was I working on, where did I leave off, and what needs my attention?*
 
----
+It runs entirely on your machine. No cloud telemetry, no analytics, no AI API, no stored GitHub tokens.
 
-## See Dejavu in Action
+## Why it exists
 
-Dejavu is a full-screen terminal workspace for understanding your local development history, repositories, pull requests, and activity signals.
+Terminal history, Git history and GitHub notifications live in separate places. DEJAVU joins them using explicit, attributable associations and preserves provenance and confidence for every observation. It reports missing data as missing — never as a successful empty result.
 
-### Dashboard
+## Requirements
 
-The overview brings repository and Git metrics, tracking state, and recent activity into one screen.
+- Windows 10/11 (Windows Terminal, PowerShell 7 or Windows PowerShell 5.1)
+- Node.js 22 or newer
+- Git for Windows (for repository indexing)
+- GitHub CLI (`gh`) for PR synchronization (optional; `gh auth login` required)
 
-![Dejavu Dashboard](docs/images/dashboard.png)
+DEJAVU is developed and tested on Windows. Core store/search/report features also run on other platforms via the cross-platform CI job.
 
-### Repository Overview
-
-Browse discovered repositories, current branches, recent activity, commit counts, and indexing status.
-
-![Dejavu Repository Overview](docs/images/repository-overview.png)
-
-### Pull Requests and CI
-
-Review pull-request state, review status, CI checks, and update recency across repositories.
-
-![Dejavu Pull Requests](docs/images/pull-requests.png)
-
-### Activity Timeline
-
-Trace terminal, Git, GitHub, and file activity chronologically from the local activity index.
-
-![Dejavu Activity Timeline](docs/images/activity-timeline.png)
-
-### Detailed View
-
-Inspect an individual pull request with its repository, review, checks, branches, URL, and synchronization details.
-
-![Dejavu Detailed View](docs/images/repository-details.png)
-
-### Local-First Diagnostics
-
-The read-only diagnostics view makes storage, tracking, synchronization, and data-integrity state easy to verify.
-
-![Dejavu Diagnostics](docs/images/diagnostics.png)
-
----
-
-## 🚀 Quick Start Walkthrough
+## Installation
 
 ```powershell
-# 1. Install globally (npm package: dejavu-terminal, binary: dejavu)
-npm install -g dejavu-terminal@latest
-
-# 2. Run initial onboarding and discovery
+npm install -g dejavu-terminal
+dejavu --version
 dejavu init
-
-# 3. Open the interactive developer dashboard
-dejavu
-
-# 4. Explore activity intelligence
-dejavu projects
-dejavu prs --failed-checks
-dejavu timeline
-dejavu today
-dejavu summary
 ```
 
----
+From a source checkout:
 
-## ⚡ Core Capabilities
+```powershell
+npm ci
+npm run build
+node dist/index.js init
+```
 
-- **Complete Developer History** — Imports past PSReadLine history (both PowerShell 7 and Windows PowerShell 5.1), indexes Git repos, and pulls cross-repository GitHub pull requests.
-- **Reliable Continuous Terminal Tracking** — Captures commands, timestamps, working directories, exit statuses, and session identities into a local spool (`captured.jsonl`) with transactional SQLite ingestion and persistent checkpoints.
-- **GitHub Intelligence** — Discovers PRs across repositories, synchronizes formal reviews (approvals, changes requested), CI check runs (passing, failing, pending), and handles API rate limits gracefully with exponential backoff.
-- **Filesystem Change Tracking** — Monitors approved project roots for file creation, modification, deletion, and bursts with automatic exclusion of build artifacts, `.git`, `node_modules`, and `.env` credentials.
-- **Interactive TUI Dashboard** — Built with Ink 8 and React 19 featuring Overview, Projects, Git, Pull Requests, Timeline, Search, Sessions, and Settings with real-time stats and keyboard navigation.
-- **Strictly Local-First & Private** — All data is stored in a local SQLite database (`%APPDATA%\dejavu\data\dejavu.db`). No cloud telemetry, no code uploads, no secret tracking, automatic token redaction, pause/resume controls, and complete purge/export support.
+## Initialization
 
----
+`dejavu init` walks through environment detection, explains exactly what continuous tracking collects, and asks for explicit consent before enabling shell integration. It then:
 
-## 🖥️ Interactive Dashboard
+1. Initializes the SQLite database and applies numbered migrations.
+2. Imports PSReadLine history (timestamps labelled **inferred** — never presented as exact).
+3. Discovers projects under configured scan roots.
+4. Indexes Git branches and commits with read-only commands.
+5. Synchronizes PRs, reviews and CI checks through the authenticated `gh` CLI.
+6. Configures tracking only if you opt in (marker-guarded, reversible PowerShell profile edits).
 
-Running `dejavu` with no arguments opens a full-screen terminal application (alternate screen buffer). It fills the entire Windows Terminal viewport and adapts to resizing:
+Safe non-interactive form:
 
-- **Wide (140+ columns)** — full sidebar, four metric cards per row, split panels, full tables.
-- **Medium (100–139)** — full sidebar, two-column content, compact metadata.
-- **Narrow (80–99)** — compact sidebar, single-column panels, condensed tables.
-- **Very narrow (<80)** — compact navigation strip and a resize hint.
+```powershell
+dejavu init --non-interactive --scan-root C:\dev --skip-github --skip-shell --skip-history
+```
 
-Keyboard controls (also available in the in-app `?` help overlay and status bar):
+## Main commands
 
-| Key | Action |
-| --- | --- |
-| `1`–`9` | Switch section (Overview, Projects, Git, Pull Requests, Timeline, Search, Sessions, Settings, Diagnostics) |
-| `↑` / `↓` | Move selection |
-| `←` / `→` | Cycle filter tabs |
-| `PgUp` / `PgDn` | Page through lists |
-| `Home` / `End` | First / last row |
-| `Enter` | Inspect selected item |
-| `Esc` | Back / close overlay / leave search input |
-| `/` | Focus the inline filter or search input |
-| `F` | Cycle quick filter (Pull Requests) |
-| `S` | Cycle sort order (Pull Requests) |
-| `R` | Refresh from the local database |
-| `P` | Pause / resume tracking (requires confirmation) |
-| `?` | Help overlay |
-| `Q` or `Ctrl+C` | Exit and restore the terminal |
+```powershell
+dejavu                         # full-screen interactive dashboard (TTY only)
+dejavu briefing                # daily developer briefing
+dejavu briefing --weekly       # weekly briefing
+dejavu recall [project]        # reconstruct project context
+dejavu resume [project]        # safe, explicit resume options
+dejavu attention               # prioritized attention center
+dejavu git status [path]       # read-only working-tree observation
+dejavu branches --stale        # inactive branches (never a delete recommendation)
+dejavu prs --attention         # PR attention signals
+dejavu contributions           # observed contribution metrics
+dejavu search "auth" --type commit
+dejavu sessions                # reconstructed sessions
+dejavu report --weekly --format markdown
+dejavu privacy                 # privacy audit
+dejavu cleanup --dry-run       # retention preview
+dejavu db stats                # database statistics
+dejavu backup                  # WAL-safe backup
+dejavu doctor                  # diagnostics
+```
 
-The dashboard reads only from the local SQLite store. Test-generated repositories are detected and excluded from the user-facing Projects view (they remain in storage and are reported in Diagnostics). Unknown, stale and zero values are labelled distinctly.
+See [docs/CLI_REFERENCE.md](docs/CLI_REFERENCE.md) for all commands and options.
 
----
+## Dashboard
 
-## 🛠️ Command Reference
+`dejavu` opens a full-screen Ink TUI. Navigation digits `1`–`9` are preserved from v0.2; additional views use `b` (Briefing), `a` (Attention), `c` (Contributions), `v` (Privacy) and `d` (Database). See [docs/TUI_KEYBOARD.md](docs/TUI_KEYBOARD.md).
 
-### Onboarding & Diagnostics
-- `dejavu` — Launch the interactive TUI dashboard.
-- `dejavu init` — Run complete onboarding and historical discovery.
-  - `--non-interactive` — Execute without interactive prompts using safe defaults.
-  - `--scan-root <paths...>` — Specify development root paths to discover repositories.
-  - `--enable-shell` — Explicitly enable PowerShell tracking during init.
-  - `--skip-github` — Skip GitHub PR and check synchronization.
-  - `--skip-history` — Skip PSReadLine command history import.
-  - `--skip-shell` — Do not install PowerShell shell integration.
-- `dejavu status` — View overall system, tracking, database, and spool status.
-- `dejavu doctor` — Run diagnostics on Node.js, Windows, PowerShell profiles, SQLite integrity, Git, and GitHub CLI.
+Views: Overview, Projects, Git, Pull Requests, Timeline, Search, Sessions, Briefing, Attention, Contributions, Privacy, Database, Settings, Diagnostics.
 
-### Projects & Git Intelligence
-- `dejavu projects [--all] [--search <query>]` — List indexed development projects.
-- `dejavu project <name>` — Show detail and recent events for a specific project.
-- `dejavu git` — Show cross-project Git overview.
-- `dejavu branches [--all]` — List observed branches across repositories.
-- `dejavu commits [--last <days>] [--project <name>]` — Inspect commit history.
-- `dejavu activity` — View cross-repository Git events.
+Actual screenshots are in [docs/images](docs/images).
 
-### GitHub Intelligence
-- `dejavu prs` — List pull requests.
-  - `--open`, `--closed`, `--merged`, `--all` — State filters.
-  - `--failed-checks` — Show only PRs with failing CI checks.
-  - `--awaiting-review` — Show PRs requiring review.
-- `dejavu pr <number>` — Show PR details including reviews and check statuses.
+## Privacy
 
-### Timeline & Summaries
-- `dejavu timeline` — View chronological development activity across all sources.
-  - `--project <name>`, `--branch <name>`, `--type <type>`, `--from <date>`, `--to <date>`, `--session <id>`, `--pr <number>`.
-- `dejavu today` — Summary of development activity today.
-- `dejavu week` — Summary of current week's activity.
-- `dejavu summary [--weekly]` — Consolidated activity report.
-- `dejavu search "<query>"` — Search local developer activity history.
+- Terminal **output** is never collected; only command text (redacted) and working directory.
+- File contents are never collected; only paths and change types when monitoring is explicitly enabled.
+- GitHub tokens are never stored; synchronization uses the `gh` CLI.
+- Exclusions, redaction and retention are configurable via `dejavu config`.
+- Shell profile changes are marker-guarded, backed up and reversible with `dejavu shell disable`.
 
-### Continuous Tracking & Synchronization
-- `dejavu shell enable` — Install continuous tracking module into PowerShell profiles.
-- `dejavu shell disable` — Remove tracking integration and restore profile backups.
-- `dejavu shell pause` — Pause tracking without uninstalling the module.
-- `dejavu shell resume` — Resume tracking.
-- `dejavu shell status` — Display current shell hook and capture status.
-- `dejavu shell ingest` — Manually trigger spool ingestion into SQLite.
-- `dejavu sync` — Synchronize all sources (`--all`, `--github`, `--git`, `--ingest`).
+Full details: [docs/PRIVACY.md](docs/PRIVACY.md) and `dejavu privacy`.
 
-### Data Governance
-- `dejavu export [--output <path>]` — Export local database to a JSON snapshot.
-- `dejavu purge [--days <N>]` — Purge records older than N days or purge all records.
+## Documentation
 
----
+- [v0.3 plan](docs/V0.3_PLAN.md) and [v0.3 architecture](docs/V0.3_ARCHITECTURE.md)
+- [Briefing](docs/BRIEFING.md) · [Project recall](docs/PROJECT_RECALL.md) · [Attention](docs/ATTENTION.md)
+- [Sessions](docs/SESSION_INTELLIGENCE.md) · [Contributions](docs/CONTRIBUTIONS.md) · [Search](docs/SEARCH.md)
+- [Database](docs/DATABASE.md) · [Backup and restore](docs/BACKUP_RESTORE.md) · [Privacy](docs/PRIVACY.md)
+- [Troubleshooting](docs/TROUBLESHOOTING.md) · [Security](docs/SECURITY.md) · [Changelog](CHANGELOG.md)
 
-## 🔒 Security & Privacy
+## Troubleshooting
 
-1. **Local-first**: Data remains on `%APPDATA%\dejavu\`. No third-party servers.
-2. **Redaction**: GitHub tokens (`ghp_...`), AWS keys, private tokens, and password arguments (`-p <secret>`) are redacted before database writes.
-3. **Exclusions**: `.git`, `node_modules`, build output (`dist`, `build`, `out`), `.env`, and credential files are automatically ignored by watchers and scanners.
-4. **Read-only Git Operations**: DEJAVU will never push, commit, merge, or change your Git branches.
-5. **Reversible Profiles**: Modifying PowerShell profiles creates a `.dejavu-backup` file, and `dejavu shell disable` cleanly removes the marker blocks.
+Run `dejavu doctor`. It reports healthy / warning / error / not-configured / unknown with actionable suggestions and a secret-leak check. See [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md).
 
----
+## Uninstallation
 
-## 💻 System Requirements
+```powershell
+dejavu shell disable            # removes marker-guarded profile patches (reversible)
+npm uninstall -g dejavu-terminal
+```
 
-- **Platform**: Windows 10 or Windows 11.
-- **Node.js**: >= 22.0.0 (uses ES Modules and better-sqlite3 native driver).
-- **PowerShell**: PowerShell 7 (`pwsh`) recommended, Windows PowerShell 5.1 supported.
-- **Optional Tools**:
-  - `git` for repository indexing.
-  - `gh` (GitHub CLI) authenticated via `gh auth login` for PR and CI check sync.
+The local database and config remain in `%APPDATA%\dejavu`. Remove that directory only after exporting a backup if you want to keep your history.
 
----
+## License
 
-## 📄 License
-
-MIT License.
+MIT

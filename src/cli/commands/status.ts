@@ -37,7 +37,7 @@ export function registerStatusCommand(program: Command): void {
       }
       console.log(`  Captured Spool:    ${shellStatus.logPath} (${spoolSize} bytes)`);
 
-      withStore((store) => {
+      await withStore((store) => {
         const cp = store.getIngestionCheckpoint('powershell_jsonl');
         console.log(`  Spool Ingested:    ${cp ? cp.lastByteOffset + ' bytes (' + cp.lastLine + ' lines)' : 'no checkpoints recorded'}`);
 

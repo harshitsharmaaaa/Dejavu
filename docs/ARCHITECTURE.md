@@ -1,5 +1,7 @@
 # DEJAVU Architecture
 
+> **v0.3 note:** This document describes the foundational architecture. The Developer Intelligence Upgrade adds a shared `src/services/` layer between the CLI/TUI and `Store`, migration `003_intelligence.sql`, FTS5 search with a LIKE fallback, WAL-safe backup/restore and five additional service-backed TUI views. See [V0.3_ARCHITECTURE.md](V0.3_ARCHITECTURE.md) for the current design.
+
 ## 1. Design principles
 
 1. Local-first: all user data lives on the machine; no mandatory cloud backend.

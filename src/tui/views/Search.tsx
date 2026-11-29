@@ -18,6 +18,11 @@ const CATEGORY_TONE: Record<SearchResult['category'], Tone> = {
   'pull-request': 'warning',
   project: 'success',
   commit: 'success',
+  session: 'secondary',
+  branch: 'primary',
+  file: 'muted',
+  review: 'warning',
+  repository: 'primary',
 };
 
 export function Search({

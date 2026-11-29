@@ -187,10 +187,179 @@ CREATE INDEX IF NOT EXISTS idx_reviews_pr ON reviews (pull_request_id);
 CREATE INDEX IF NOT EXISTS idx_check_runs_pr ON check_runs (pull_request_id);
 `;
 
+const MIGRATIONS_003 = `
+-- v0.3 additive schema. No existing table, index or row is dropped.
+CREATE TABLE IF NOT EXISTS git_status_observations (
+  id TEXT PRIMARY KEY,
+  repository_id TEXT NOT NULL,
+  branch TEXT NULL,
+  head_sha TEXT NULL,
+  staged_count INTEGER NOT NULL DEFAULT 0,
+  unstaged_count INTEGER NOT NULL DEFAULT 0,
+  untracked_count INTEGER NOT NULL DEFAULT 0,
+  ahead INTEGER NOT NULL DEFAULT 0,
+  behind INTEGER NOT NULL DEFAULT 0,
+  upstream TEXT NULL,
+  remote TEXT NULL,
+  is_detached INTEGER NOT NULL DEFAULT 0,
+  observed_at TEXT NOT NULL,
+  source TEXT NOT NULL DEFAULT 'git',
+  confidence REAL NOT NULL DEFAULT 1.0,
+  FOREIGN KEY (repository_id) REFERENCES repositories (id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_git_status_repo_time ON git_status_observations (repository_id, observed_at);
+CREATE INDEX IF NOT EXISTS idx_git_status_branch ON git_status_observations (branch);
+
+CREATE TABLE IF NOT EXISTS sync_checkpoints (
+  source TEXT PRIMARY KEY,
+  last_attempt_at TEXT NULL,
+  last_success_at TEXT NULL,
+  status TEXT NOT NULL DEFAULT 'unknown',
+  message TEXT NULL,
+  cursor TEXT NULL,
+  item_count INTEGER NOT NULL DEFAULT 0,
+  updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_sync_checkpoints_status ON sync_checkpoints (status);
+CREATE INDEX IF NOT EXISTS idx_activity_project_time ON activity_events (project_id, occurred_at);
+CREATE INDEX IF NOT EXISTS idx_activity_sync ON activity_events (sync_status);
+CREATE INDEX IF NOT EXISTS idx_sessions_started ON sessions (started_at);
+CREATE INDEX IF NOT EXISTS idx_prs_state ON pull_requests (state);
+CREATE INDEX IF NOT EXISTS idx_file_events_time ON file_events (occurred_at);
+`;
+
 const EMBEDDED_MIGRATIONS: Record<string, string> = {
   '001_initial': MIGRATIONS_001,
   '002_extensions': MIGRATIONS_002,
+  '003_intelligence': MIGRATIONS_003,
 };
+
+/**
+ * Add a column only when it is absent. SQLite has no `ADD COLUMN IF NOT EXISTS`,
+ * so this keeps upgrades safe even if a previous run stopped midway.
+ */
+function ensureColumn(db: InstanceType<typeof Database>, table: string, column: string, definition: string): void {
+  const columns = db.prepare('PRAGMA table_info(' + table + ')').all() as Array<{ name: string }>;
+  if (columns.some((entry) => entry.name === column)) return;
+  db.exec('ALTER TABLE ' + table + ' ADD COLUMN ' + column + ' ' + definition);
+}
+
+/**
+ * FTS5 is bundled with better-sqlite3 but not with every SQLite build. Setup is
+ * guarded and idempotent; search falls back to parameterized LIKE queries when
+ * these tables are unavailable.
+ */
+function ensureSearchIndexes(db: InstanceType<typeof Database>): void {
+  const flag = db.prepare("SELECT value FROM user_config WHERE key = 'fts5_schema_version'").get() as { value: string } | undefined;
+  if (flag?.value === '1') return;
+  const schema = `
+      CREATE VIRTUAL TABLE IF NOT EXISTS fts_events USING fts5(
+        id UNINDEXED, type, branch, source, project_id UNINDEXED,
+        repository_id UNINDEXED, occurred_at UNINDEXED
+      );
+      CREATE VIRTUAL TABLE IF NOT EXISTS fts_commands USING fts5(
+        id UNINDEXED, command, cwd, occurred_at UNINDEXED
+      );
+      CREATE VIRTUAL TABLE IF NOT EXISTS fts_projects USING fts5(
+        id UNINDEXED, name, path
+      );
+      CREATE VIRTUAL TABLE IF NOT EXISTS fts_commits USING fts5(
+        id UNINDEXED, hash, message, author, occurred_at UNINDEXED
+      );
+      CREATE VIRTUAL TABLE IF NOT EXISTS fts_prs USING fts5(
+        id UNINDEXED, number UNINDEXED, title, state, repository_id UNINDEXED, updated_at UNINDEXED
+      );
+
+      CREATE TRIGGER IF NOT EXISTS fts_events_ai AFTER INSERT ON activity_events BEGIN
+        INSERT INTO fts_events(rowid, id, type, branch, source, project_id, repository_id, occurred_at)
+        VALUES (new.rowid, new.id, COALESCE(new.type,''), COALESCE(new.branch,''), COALESCE(new.source,''),
+                COALESCE(new.project_id,''), COALESCE(new.repository_id,''), COALESCE(new.occurred_at,''));
+      END;
+      CREATE TRIGGER IF NOT EXISTS fts_events_ad AFTER DELETE ON activity_events BEGIN
+        DELETE FROM fts_events WHERE rowid = old.rowid;
+      END;
+      CREATE TRIGGER IF NOT EXISTS fts_events_au AFTER UPDATE ON activity_events BEGIN
+        DELETE FROM fts_events WHERE rowid = old.rowid;
+        INSERT INTO fts_events(rowid, id, type, branch, source, project_id, repository_id, occurred_at)
+        VALUES (new.rowid, new.id, COALESCE(new.type,''), COALESCE(new.branch,''), COALESCE(new.source,''),
+                COALESCE(new.project_id,''), COALESCE(new.repository_id,''), COALESCE(new.occurred_at,''));
+      END;
+
+      CREATE TRIGGER IF NOT EXISTS fts_commands_ai AFTER INSERT ON terminal_commands BEGIN
+        INSERT INTO fts_commands(rowid, id, command, cwd, occurred_at)
+        VALUES (new.rowid, new.id, COALESCE(new.command,''), COALESCE(new.cwd,''), COALESCE(new.executed_at,''));
+      END;
+      CREATE TRIGGER IF NOT EXISTS fts_commands_ad AFTER DELETE ON terminal_commands BEGIN
+        DELETE FROM fts_commands WHERE rowid = old.rowid;
+      END;
+      CREATE TRIGGER IF NOT EXISTS fts_commands_au AFTER UPDATE ON terminal_commands BEGIN
+        DELETE FROM fts_commands WHERE rowid = old.rowid;
+        INSERT INTO fts_commands(rowid, id, command, cwd, occurred_at)
+        VALUES (new.rowid, new.id, COALESCE(new.command,''), COALESCE(new.cwd,''), COALESCE(new.executed_at,''));
+      END;
+
+      CREATE TRIGGER IF NOT EXISTS fts_projects_ai AFTER INSERT ON projects BEGIN
+        INSERT INTO fts_projects(rowid, id, name, path) VALUES (new.rowid, new.id, COALESCE(new.name,''), COALESCE(new.path,''));
+      END;
+      CREATE TRIGGER IF NOT EXISTS fts_projects_ad AFTER DELETE ON projects BEGIN
+        DELETE FROM fts_projects WHERE rowid = old.rowid;
+      END;
+      CREATE TRIGGER IF NOT EXISTS fts_projects_au AFTER UPDATE ON projects BEGIN
+        DELETE FROM fts_projects WHERE rowid = old.rowid;
+        INSERT INTO fts_projects(rowid, id, name, path) VALUES (new.rowid, new.id, COALESCE(new.name,''), COALESCE(new.path,''));
+      END;
+
+      CREATE TRIGGER IF NOT EXISTS fts_commits_ai AFTER INSERT ON commits BEGIN
+        INSERT INTO fts_commits(rowid, id, hash, message, author, occurred_at)
+        VALUES (new.rowid, new.id, COALESCE(new.hash,''), COALESCE(new.message,''), COALESCE(new.author,''), COALESCE(new.committed_at,''));
+      END;
+      CREATE TRIGGER IF NOT EXISTS fts_commits_ad AFTER DELETE ON commits BEGIN
+        DELETE FROM fts_commits WHERE rowid = old.rowid;
+      END;
+      CREATE TRIGGER IF NOT EXISTS fts_commits_au AFTER UPDATE ON commits BEGIN
+        DELETE FROM fts_commits WHERE rowid = old.rowid;
+        INSERT INTO fts_commits(rowid, id, hash, message, author, occurred_at)
+        VALUES (new.rowid, new.id, COALESCE(new.hash,''), COALESCE(new.message,''), COALESCE(new.author,''), COALESCE(new.committed_at,''));
+      END;
+
+      CREATE TRIGGER IF NOT EXISTS fts_prs_ai AFTER INSERT ON pull_requests BEGIN
+        INSERT INTO fts_prs(rowid, id, number, title, state, repository_id, updated_at)
+        VALUES (new.rowid, new.id, new.number, COALESCE(new.title,''), COALESCE(new.state,''), COALESCE(new.repository_id,''), COALESCE(new.updated_at,''));
+      END;
+      CREATE TRIGGER IF NOT EXISTS fts_prs_ad AFTER DELETE ON pull_requests BEGIN
+        DELETE FROM fts_prs WHERE rowid = old.rowid;
+      END;
+      CREATE TRIGGER IF NOT EXISTS fts_prs_au AFTER UPDATE ON pull_requests BEGIN
+        DELETE FROM fts_prs WHERE rowid = old.rowid;
+        INSERT INTO fts_prs(rowid, id, number, title, state, repository_id, updated_at)
+        VALUES (new.rowid, new.id, new.number, COALESCE(new.title,''), COALESCE(new.state,''), COALESCE(new.repository_id,''), COALESCE(new.updated_at,''));
+      END;
+
+      INSERT INTO fts_events(rowid, id, type, branch, source, project_id, repository_id, occurred_at)
+        SELECT rowid, id, COALESCE(type,''), COALESCE(branch,''), COALESCE(source,''),
+               COALESCE(project_id,''), COALESCE(repository_id,''), COALESCE(occurred_at,'') FROM activity_events;
+      INSERT INTO fts_commands(rowid, id, command, cwd, occurred_at)
+        SELECT rowid, id, COALESCE(command,''), COALESCE(cwd,''), COALESCE(executed_at,'') FROM terminal_commands;
+      INSERT INTO fts_projects(rowid, id, name, path)
+        SELECT rowid, id, COALESCE(name,''), COALESCE(path,'') FROM projects;
+      INSERT INTO fts_commits(rowid, id, hash, message, author, occurred_at)
+        SELECT rowid, id, COALESCE(hash,''), COALESCE(message,''), COALESCE(author,''), COALESCE(committed_at,'') FROM commits;
+      INSERT INTO fts_prs(rowid, id, number, title, state, repository_id, updated_at)
+        SELECT rowid, id, number, COALESCE(title,''), COALESCE(state,''), COALESCE(repository_id,''), COALESCE(updated_at,'') FROM pull_requests;
+  `;
+  try {
+    db.transaction(() => {
+      db.exec(schema);
+      db.prepare("INSERT INTO user_config (key, value) VALUES ('fts5_schema_version', '1') ON CONFLICT(key) DO UPDATE SET value = excluded.value").run();
+    })();
+  } catch {
+    // FTS5 is optional. The transaction above rolls back partial schema or
+    // backfill work, so the next startup can safely try again. The search
+    // service detects missing tables and uses bounded LIKE queries instead.
+  }
+}
 
 function getMigrationsDir(): string | null {
   try {
@@ -244,4 +413,64 @@ export function runMigrations(db: InstanceType<typeof Database>): void {
       throw new DatabaseError('Failed to apply migration ' + name + ': ' + String(error));
     }
   }
+
+  // Post-migration hardening. Kept outside the numbered SQL files because
+  // SQLite cannot express idempotent ALTER TABLE / virtual table creation.
+  db.transaction(() => {
+    ensureColumn(db, 'check_runs', 'url', 'TEXT NULL');
+    ensureColumn(db, 'check_runs', 'commit_sha', 'TEXT NULL');
+    ensureColumn(db, 'terminal_commands', 'timestamp_kind', "TEXT NOT NULL DEFAULT 'observed'");
+    ensureColumn(db, 'reviews', 'url', 'TEXT NULL');
+    ensureColumn(db, 'reviews', 'body', 'TEXT NULL');
+  })();
+  normalizeExistingTimestamps(db);
+  ensureSearchIndexes(db);
+}
+
+/**
+ * One-time normalization of timestamps written by v0.2 with non-UTC offsets
+ * (for example Git's `+05:30`). Bounded batches keep migration time linear
+ * and a metadata flag makes the operation idempotent.
+ */
+function normalizeExistingTimestamps(db: InstanceType<typeof Database>): void {
+  const flag = 'utc_normalized_v03';
+  const existing = db.prepare('SELECT value FROM user_config WHERE key = ?').get(flag) as { value: string } | undefined;
+  if (existing?.value === '1') return;
+  const targets: Array<[string, string]> = [
+    ['projects', 'created_at'], ['projects', 'last_activity_at'],
+    ['repositories', 'created_at'], ['repositories', 'updated_at'],
+    ['sessions', 'started_at'], ['sessions', 'ended_at'],
+    ['terminal_commands', 'executed_at'], ['terminal_commands', 'created_at'],
+    ['activity_events', 'occurred_at'], ['activity_events', 'collected_at'],
+    ['branch_observations', 'first_seen_at'], ['branch_observations', 'last_seen_at'],
+    ['commits', 'author_at'], ['commits', 'committed_at'],
+    ['pull_requests', 'created_at'], ['pull_requests', 'updated_at'],
+    ['pull_requests', 'merged_at'], ['pull_requests', 'closed_at'], ['pull_requests', 'last_sync_at'],
+    ['reviews', 'submitted_at'], ['check_runs', 'started_at'], ['check_runs', 'completed_at'],
+    ['file_events', 'occurred_at'],
+  ];
+  db.transaction(() => {
+    for (const [table, column] of targets) {
+      const update = db.prepare(`UPDATE ${table} SET ${column} = ? WHERE rowid = ?`);
+      // Rows whose timestamp is not already canonical UTC do not end in "Z".
+      // Page by rowid so unparseable values still advance the cursor and no
+      // eligible row is skipped before the completion flag is written.
+      let cursor = 0;
+      for (;;) {
+        const rows = db.prepare(
+          `SELECT rowid AS rid, ${column} AS value FROM ${table}
+            WHERE rowid > ? AND ${column} IS NOT NULL AND ${column} NOT LIKE '%Z'
+            ORDER BY rowid LIMIT 500`,
+        ).all(cursor) as Array<{ rid: number; value: string }>;
+        if (rows.length === 0) break;
+        for (const row of rows) {
+          const parsed = new Date(row.value);
+          if (!Number.isNaN(parsed.getTime())) update.run(parsed.toISOString(), row.rid);
+          cursor = Math.max(cursor, row.rid);
+        }
+        if (rows.length < 500) break;
+      }
+    }
+    db.prepare("INSERT INTO user_config (key, value) VALUES (?, '1') ON CONFLICT(key) DO UPDATE SET value = '1'").run(flag);
+  })();
 }

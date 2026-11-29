@@ -5,6 +5,8 @@ export interface RawCommandEvent {
   exitStatus: number | null;
   sessionId: string | null;
   source: 'historical' | 'prospective';
+  /** Inferred timestamps (for example PSReadLine file mtime) are labelled. */
+  timestampKind?: 'observed' | 'inferred';
 }
 
 export interface SessionContext {
@@ -31,7 +33,7 @@ export interface GitRepoSnapshot {
   repositoryFullName: string;
   localPath: string;
   branches: Array<{ name: string; isRemote: boolean; commit: string }>;
-  commits: Array<{ hash: string; message: string; author: string; authorAt: string }>;
+  commits: Array<{ hash: string; message: string; author: string; authorAt: string; committedAt?: string }>;
 }
 
 export interface GitCollector {

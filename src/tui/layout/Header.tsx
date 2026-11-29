@@ -15,6 +15,11 @@ const VIEW_SUBTITLES: Record<ViewId, string> = {
   timeline: 'Chronological activity',
   search: 'Local activity search',
   sessions: 'Terminal sessions',
+  briefing: 'Developer intelligence briefing',
+  attention: 'Prioritized attention signals',
+  contributions: 'Observed contributions',
+  privacy: 'Privacy audit',
+  database: 'Database diagnostics',
   settings: 'Configuration and privacy',
   diagnostics: 'System integrity',
 };

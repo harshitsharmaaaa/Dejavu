@@ -1,0 +1,277 @@
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { createHarness, type TestHarness } from '../support/context.js';
+import { buildBriefing } from '../../src/services/briefing.js';
+import { buildAttention, ATTENTION_RULES } from '../../src/services/attention.js';
+import { buildRecall } from '../../src/services/recall.js';
+import { resolveProject, buildProjectContext } from '../../src/services/projects.js';
+import { buildSessionsReport, buildSessionDetail } from '../../src/services/sessions.js';
+import { buildContributions } from '../../src/services/contributions.js';
+import { parseSearchQuery, unifiedSearch } from '../../src/services/search.js';
+import { buildPrivacyAudit } from '../../src/services/privacy.js';
+import { redactSecrets } from '../../src/core/secrets/redaction.js';
+import { syncGitHub } from '../../src/github/sync.js';
+import { retentionDryRun, runCleanup } from '../../src/services/database.js';
+import { MockGitHubClient } from '../../src/github/mock.js';
+import { classifyFreshness, observedDuration } from '../../src/services/time.js';
+import { startOfLocalDay } from '../../src/services/time.js';
+
+describe('v0.3 shared intelligence services', () => {
+  let h: TestHarness;
+
+  beforeEach(() => {
+    h = createHarness();
+  });
+  afterEach(() => h.cleanup());
+
+  function seed(): void {
+    const now = h.context.now;
+    const dayStart = startOfLocalDay(now).toISOString();
+    const at = new Date(new Date(dayStart).getTime() + 3_600_000).toISOString();
+    const projectId = h.store.upsertProject('C:/dev/alpha', 'alpha', 'scan');
+    const projectId2 = h.store.upsertProject('C:/dev/beta', 'beta', 'scan');
+    const repoId = h.store.upsertRepository('C:/dev/alpha', 'acme/alpha', 'https://github.com/acme/alpha', 'main');
+    h.store.upsertBranchObservation(repoId, 'feature/auth', at);
+    h.store.upsertCommit(repoId, 'abc123', 'Add authentication', 'dev', at, at);
+    h.store.upsertSession('sess-1', 'pwsh', at, new Date(new Date(at).getTime() + 1_800_000).toISOString());
+    h.store.insertCommand({
+      command: 'git commit -m "auth"', cwd: 'C:/dev/alpha', executedAt: at,
+      exitStatus: 0, sessionId: 'sess-1', source: 'prospective',
+    }, 'cmd-1');
+    h.store.insertEvent({
+      type: 'command', occurredAt: at, projectId, repositoryId: repoId, branch: 'feature/auth',
+      commitId: null, prId: null, sessionId: 'sess-1', source: 'terminal',
+      association: 'verified', confidence: 1,
+    });
+    h.store.insertFileEvent({ projectId, path: 'C:/dev/alpha/src/auth.ts', eventType: 'file_modified', occurredAt: at, sessionId: 'sess-1' });
+    h.store.upsertPullRequest({
+      repositoryId: repoId, repositoryFullName: 'acme/alpha', number: 12, title: 'Add auth flow',
+      state: 'open', author: 'dev', sourceBranch: 'feature/auth', targetBranch: 'main',
+      url: 'https://github.com/acme/alpha/pull/12', createdAt: at, updatedAt: at,
+      mergedAt: null, closedAt: null, reviewDecision: 'CHANGES_REQUESTED',
+      failedChecks: 1, pendingChecks: 1,
+    });
+    const prId = 'repo:12';
+    const prRow = h.db.prepare('SELECT id FROM pull_requests WHERE number = 12').get() as { id: string };
+    h.store.upsertReview({
+      id: 'rev-1', pullRequestId: prRow.id, author: 'lead', state: 'CHANGES_REQUESTED', submittedAt: at, url: null,
+    });
+    h.store.upsertCheckRun({
+      id: 'check-1', pullRequestId: prRow.id, name: 'tests', status: 'completed', conclusion: 'failure',
+      startedAt: at, completedAt: at, url: 'https://github.com/acme/alpha/runs/1', commitSha: 'abc123',
+    });
+    h.store.setSyncMetadata('github_last_sync', at);
+    void prId;
+    void projectId2;
+  }
+
+  it('builds a briefing only from observed data and reports limitations', () => {
+    seed();
+    const briefing = buildBriefing(h.context, { range: 'day' });
+    expect(briefing.overview.projectsWorkedOn).toBe(1);
+    expect(briefing.overview.commits).toBe(1);
+    expect(briefing.overview.prsOpened).toBe(1);
+    expect(briefing.overview.reviewsSubmitted).toBe(1);
+    expect(briefing.overview.filesChanged).toBe(1);
+    expect(briefing.projects[0].name).toBe('alpha');
+    expect(briefing.projects[0].branch).toBe('feature/auth');
+    expect(briefing.milestones.some((m) => m.kind === 'commit')).toBe(true);
+    expect(briefing.milestones.some((m) => m.kind === 'pr-opened')).toBe(true);
+    expect(briefing.milestones.some((m) => m.kind === 'review')).toBe(true);
+    expect(briefing.timeline.length).toBeGreaterThan(0);
+  });
+
+  it('does not fabricate activity for an empty database', () => {
+    const briefing = buildBriefing(h.context, { range: 'day' });
+    expect(briefing.overview.projectsWorkedOn).toBe(0);
+    expect(briefing.overview.commits).toBe(0);
+    expect(briefing.notes.some((n) => n.includes('not a productivity measure'))).toBe(true);
+  });
+
+  it('applies documented attention rules with priority and freshness', () => {
+    seed();
+    const report = buildAttention(h.context, { now: h.context.now });
+    expect(report.counts.critical).toBeGreaterThanOrEqual(1);
+    expect(report.items.some((i) => i.kind === 'failed-ci' && i.priority === 'critical')).toBe(true);
+    expect(report.items.some((i) => i.kind === 'changes-requested')).toBe(true);
+    expect(report.items.every((i) => i.evidence.length > 0)).toBe(true);
+    expect(ATTENTION_RULES.length).toBeGreaterThanOrEqual(9);
+  });
+
+  it('never treats unknown review state as blocked', () => {
+    seed();
+    h.db.prepare("UPDATE pull_requests SET review_decision = NULL, failed_checks = 0, pending_checks = 0").run();
+    const report = buildAttention(h.context, { now: h.context.now });
+    const awaiting = report.items.find((i) => i.kind === 'awaiting-review');
+    expect(awaiting?.priority).toBe('informational');
+    expect(awaiting?.detail).toContain('not assumed to be blocked');
+  });
+
+  it('resolves projects without silently selecting an ambiguous match', () => {
+    h.store.upsertProject('C:/dev/alpha', 'alpha', 'scan');
+    h.store.upsertProject('C:/work/alpha', 'alpha', 'scan');
+    const resolution = resolveProject(h.context, 'alpha');
+    expect(resolution.ambiguous).toBe(true);
+    expect(resolution.selected).toBeNull();
+    expect(resolution.matches.length).toBe(2);
+    const unique = resolveProject(h.context, 'work');
+    expect(unique.selected?.name).toBe('alpha');
+  });
+
+  it('reconstructs recall with separated provenance sections', () => {
+    seed();
+    const report = buildRecall(h.context, 'alpha', { collectFresh: false });
+    expect(report.project.name).toBe('alpha');
+    expect(report.gitHistorical.branch).toBe('feature/auth');
+    expect(report.sections.historical.length).toBeGreaterThan(0);
+    expect(report.sections.inferred.length).toBeGreaterThan(0);
+    expect(report.sections.unavailable.length).toBeGreaterThan(0);
+    expect(report.lastSession?.duration.kind).toBe('observed');
+    expect(report.outstanding.length).toBeGreaterThan(0);
+    expect(report.resume.actions.every((a) => a.requiresConfirmation)).toBe(true);
+    expect(report.resume.suggestedCommand).toContain('git status --short --branch');
+  });
+
+  it('reconstructs sessions with observation labels and timelines', () => {
+    seed();
+    const report = buildSessionsReport(h.context, {});
+    expect(report.sessions.length).toBe(1);
+    expect(report.sessions[0].project).toBe('alpha');
+    expect(report.sessions[0].branch).toBe('feature/auth');
+    expect(report.sessions[0].boundary).toBe('observed');
+    const detail = buildSessionDetail(h.context, 'sess-1');
+    expect(detail?.commands.length).toBe(1);
+    expect(detail?.timeline.length).toBeGreaterThan(1);
+    expect(detail?.duration.label).toContain('not productive time');
+  });
+
+  it('aggregates contributions with documented definitions', () => {
+    seed();
+    const report = buildContributions(h.context, { from: '2026-01-01T00:00:00.000Z', to: '2026-12-31T00:00:00.000Z' });
+    expect(report.overview.prsOpened).toBe(1);
+    expect(report.overview.reviews).toBe(1);
+    expect(report.overview.commits).toBe(1);
+    expect(report.definitions.some((d) => d.source === 'local-git')).toBe(true);
+    expect(report.byRepository.length).toBeGreaterThan(0);
+  });
+
+  it('parses structured search deterministically and filters results', () => {
+    seed();
+    const parsed = parseSearchQuery(['auth', '--type', 'commit', '--after', '2026-01-01', '--limit', '10']);
+    expect(parsed).toEqual(parseSearchQuery(['auth', '--type', 'commit', '--after', '2026-01-01', '--limit', '10']));
+    expect(parsed.terms).toEqual(['auth']);
+    expect(parsed.type).toBe('commit');
+    expect(parsed.limit).toBe(10);
+    const results = unifiedSearch(h.context, parsed);
+    expect(results.every((r) => r.category === 'commit')).toBe(true);
+    expect(results.length).toBeGreaterThan(0);
+    const projectSearch = unifiedSearch(h.context, parseSearchQuery(['alpha', '--type', 'project']));
+    expect(projectSearch.some((r) => r.title === 'alpha')).toBe(true);
+  });
+
+  it('uses FTS5 when available and still returns bounded results', () => {
+    seed();
+    expect(h.store.hasFts5()).toBe(true);
+    const results = unifiedSearch(h.context, parseSearchQuery(['authentication']));
+    expect(results.length).toBeGreaterThan(0);
+    expect(results.length).toBeLessThanOrEqual(50);
+  });
+
+  it('records idempotent command insertion without inflating counts', () => {
+    seed();
+    const before = (h.store.getSession('sess-1') as { command_count: number }).command_count;
+    h.store.insertCommand({
+      command: 'git commit -m "auth"', cwd: 'C:/dev/alpha', executedAt: new Date().toISOString(),
+      exitStatus: 0, sessionId: 'sess-1', source: 'prospective',
+    }, 'cmd-1');
+    const after = (h.store.getSession('sess-1') as { command_count: number }).command_count;
+    expect(after).toBe(before);
+  });
+
+  it('labels inferred and observed time correctly', () => {
+    const inferred = classifyFreshness(null, h.context.now);
+    expect(inferred.freshness).toBe('unknown');
+    const stale = classifyFreshness('2026-01-01T00:00:00.000Z', h.context.now, 24);
+    expect(stale.freshness).toBe('stale');
+    expect(observedDuration('2026-11-29T10:00:00.000Z', null).kind).toBe('unavailable');
+  });
+
+  it('redacts secrets and reports privacy boundaries', () => {
+    expect(redactSecrets('token ghp_abcdefghijklmnopqrstuvwxyz1234567890')).toContain('[REDACTED]');
+    const audit = buildPrivacyAudit(h.context, undefined, {
+      environment: { ghAvailable: true, ghAuthenticated: false } as never,
+      shellStatus: { isEnabled: false, isPaused: false, moduleExists: false, enabledProfiles: [] } as never,
+    });
+    expect(audit.storage.localOnly).toBe(true);
+    expect(audit.notCollected.some((s) => s.includes('Terminal output'))).toBe(true);
+    expect(audit.github.tokensStored).toBe(false);
+    expect(audit.rules.length).toBeGreaterThanOrEqual(8);
+  });
+
+  it('builds project context with explicit association and status', () => {
+    seed();
+    const project = resolveProject(h.context, 'alpha').selected!;
+    const context = buildProjectContext(h.context, project);
+    expect(context.identity.remoteUrl).toContain('github.com');
+    expect(context.git.branch).toBe('feature/auth');
+    expect(context.git.branchSource).toBe('branch_observation');
+    expect(context.commits.length).toBe(1);
+    expect(context.prs.length).toBe(1);
+  });
+
+  it('records GitHub sync checkpoints and skips unchanged PRs incrementally', async () => {
+    const client = new MockGitHubClient();
+    const first = await syncGitHub(client, h.store);
+    expect(first.errors.length).toBe(0);
+    const checkpoint = h.store.getSyncCheckpoint('github_sync');
+    expect(checkpoint?.status).toBe('ok');
+    expect(checkpoint?.cursor).toBeTruthy();
+    const second = await syncGitHub(client, h.store, { since: '2026-11-29T00:00:00.000Z' });
+    expect(second.skipped).toBe(1);
+    expect(second.reviewsSynced).toBe(0);
+  });
+
+  it('finds stored ancestor projects from a descendant file path', () => {
+    h.store.upsertProject('C:/dev/alpha', 'alpha', 'scan');
+    expect(h.store.findProjectForPath('C:/dev/alpha/src/main.ts')?.name).toBe('alpha');
+    expect(h.store.findRepositoryForPath('C:/dev/alpha/src/main.ts')).toBeNull();
+  });
+
+  it('matches multiple FTS terms without requiring a literal AND phrase', () => {
+    const repoId = h.store.upsertRepository('C:/dev/x', 'acme/x');
+    h.store.upsertCommit(repoId, 'hash1', 'fix auth flow', 'dev', '2026-11-29T10:00:00.000Z', '2026-11-29T10:00:00.000Z');
+    const results = unifiedSearch(h.context, parseSearchQuery(['fix', 'auth', '--type', 'commit']));
+    expect(results.some((result) => result.title === 'fix auth flow')).toBe(true);
+  });
+
+  it('uses effective cleanup options for both preview and execution', () => {
+    const recent = new Date(h.context.now.getTime() - 10 * 86_400_000).toISOString();
+    h.store.insertCommand({ command: 'recent', cwd: null, executedAt: recent, exitStatus: null, sessionId: 's', source: 'historical' }, 'recent-cmd');
+    const preview = retentionDryRun(h.context, undefined, { olderThanDays: 7 });
+    expect(preview.wouldRemove.terminal_commands).toBe(1);
+    const applied = runCleanup(h.context, { confirm: true, olderThanDays: 7 });
+    expect(applied.removed.terminal_commands).toBe(1);
+    expect(h.store.count('terminal_commands')).toBe(0);
+  });
+
+  it('preserves failed-check counts when check lookup is unavailable', async () => {
+    const noChecks = new MockGitHubClient();
+    noChecks.getCheckRuns = async () => [];
+    await syncGitHub(noChecks, h.store);
+    expect(h.store.listPullRequests()[0].failedChecks).toBe(1);
+  });
+
+  it('preserves previously synchronized data when discovery fails', async () => {
+    const client = new MockGitHubClient();
+    await syncGitHub(client, h.store);
+    const failing = {
+      ...client,
+      listPRsAcrossRepositories: async () => { throw new Error('API rate limit exceeded'); },
+    } as unknown as MockGitHubClient;
+    const result = await syncGitHub(failing, h.store);
+    expect(result.partial).toBe(true);
+    expect(result.errors.join(' ')).toContain('Rate limit detected');
+    expect(h.store.count('pull_requests')).toBe(1);
+    expect(h.store.count('reviews')).toBe(1);
+    expect(h.store.getSyncCheckpoint('github_sync')?.status).toBe('error');
+  });
+});

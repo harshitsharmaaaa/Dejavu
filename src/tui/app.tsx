@@ -35,6 +35,11 @@ import { Search, type SearchStatus } from './views/Search.js';
 import { Sessions } from './views/Sessions.js';
 import { Settings } from './views/Settings.js';
 import { Diagnostics } from './views/Diagnostics.js';
+import { Briefing } from './views/Briefing.js';
+import { Attention } from './views/Attention.js';
+import { Contributions } from './views/Contributions.js';
+import { Privacy } from './views/Privacy.js';
+import { DatabaseView } from './views/Database.js';
 import type {
   AttentionItem,
   BranchRecord,
@@ -385,6 +390,7 @@ export function Dashboard(): React.JSX.Element {
     nav,
     results,
     searchStatus,
+    refreshToken,
   });
 
   return (
@@ -411,9 +417,10 @@ interface RenderViewArgs {
   nav: NavigationState;
   results: SearchResult[];
   searchStatus: SearchStatus;
+  refreshToken: number;
 }
 
-function renderView({ view, data, layout, cursor, nav, results, searchStatus }: RenderViewArgs): React.ReactNode {
+function renderView({ view, data, layout, cursor, nav, results, searchStatus, refreshToken }: RenderViewArgs): React.ReactNode {
   switch (view) {
     case 'overview':
       return <Overview data={data} layout={layout} />;
@@ -475,6 +482,16 @@ function renderView({ view, data, layout, cursor, nav, results, searchStatus }: 
       );
     case 'sessions':
       return <Sessions data={data} layout={layout} cursor={cursor} query={nav.query} />;
+    case 'briefing':
+      return <Briefing layout={layout} refreshToken={refreshToken} />;
+    case 'attention':
+      return <Attention layout={layout} refreshToken={refreshToken} />;
+    case 'contributions':
+      return <Contributions layout={layout} refreshToken={refreshToken} />;
+    case 'privacy':
+      return <Privacy layout={layout} refreshToken={refreshToken} />;
+    case 'database':
+      return <DatabaseView layout={layout} refreshToken={refreshToken} />;
     case 'settings':
       return <Settings data={data} layout={layout} />;
     case 'diagnostics':

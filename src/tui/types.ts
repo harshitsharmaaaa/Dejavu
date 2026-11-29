@@ -8,6 +8,11 @@ export type ViewId =
   | 'timeline'
   | 'search'
   | 'sessions'
+  | 'briefing'
+  | 'attention'
+  | 'contributions'
+  | 'privacy'
+  | 'database'
   | 'settings'
   | 'diagnostics';
 
@@ -128,11 +133,15 @@ export interface CommandRecord {
 }
 
 export interface AttentionItem {
-  kind: 'failed-ci' | 'changes-requested' | 'awaiting-review' | 'pending-ci';
-  prNumber: number;
+  kind: 'failed-ci' | 'changes-requested' | 'awaiting-review' | 'pending-ci'
+    | 'stale-sync' | 'git-sync-failure' | 'collector-failure' | 'database-warning' | 'stale-project';
+  priority: 'critical' | 'needs-attention' | 'informational';
+  prNumber: number | null;
   repositoryName: string;
   title: string;
   detail: string;
+  freshnessLabel: string;
+  evidence: string;
 }
 
 export interface DayBucket {
@@ -190,7 +199,8 @@ export interface DashboardSnapshot {
 
 export interface SearchResult {
   id: string;
-  category: 'event' | 'command' | 'pull-request' | 'project' | 'commit';
+  category: 'event' | 'command' | 'pull-request' | 'project' | 'commit'
+    | 'session' | 'branch' | 'file' | 'review' | 'repository';
   timestamp: string | null;
   title: string;
   subtitle: string;

@@ -1,6 +1,6 @@
 {
   "name": "dejavu-terminal",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Local-first developer activity intelligence for Windows.",
   "type": "module",
   "main": "./dist/index.js",
@@ -18,6 +18,7 @@
     "dist",
     "docs",
     "README.md",
+    "CHANGELOG.md",
     "LICENSE"
   ],
   "scripts": {

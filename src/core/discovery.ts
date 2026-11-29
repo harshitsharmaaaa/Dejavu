@@ -27,6 +27,12 @@ export function discoverGitRepos(
   const results: DiscoveredProject[] = [];
   if (!existsSync(root)) return results;
 
+  // A scan root may itself be a repository. Include it instead of only
+  // examining its children.
+  if (existsSync(join(root, '.git'))) {
+    results.push({ path: root, name: root.split(/[\\/]/).filter(Boolean).pop() || root, repositoryFullName: 'local/' + root });
+  }
+
   const stack: Array<{ path: string; depth: number }> = [{ path: root, depth: 0 }];
   const visited = new Set<string>();
 
