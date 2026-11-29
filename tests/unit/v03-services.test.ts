@@ -10,6 +10,7 @@ import { parseSearchQuery, unifiedSearch } from '../../src/services/search.js';
 import { buildPrivacyAudit } from '../../src/services/privacy.js';
 import { redactSecrets } from '../../src/core/secrets/redaction.js';
 import { syncGitHub } from '../../src/github/sync.js';
+import { retentionDryRun, runCleanup } from '../../src/services/database.js';
 import { MockGitHubClient } from '../../src/github/mock.js';
 import { classifyFreshness, observedDuration } from '../../src/services/time.js';
 import { startOfLocalDay } from '../../src/services/time.js';
@@ -196,7 +197,10 @@ describe('v0.3 shared intelligence services', () => {
 
   it('redacts secrets and reports privacy boundaries', () => {
     expect(redactSecrets('token ghp_abcdefghijklmnopqrstuvwxyz1234567890')).toContain('[REDACTED]');
-    const audit = buildPrivacyAudit(h.context);
+    const audit = buildPrivacyAudit(h.context, undefined, {
+      environment: { ghAvailable: true, ghAuthenticated: false } as never,
+      shellStatus: { isEnabled: false, isPaused: false, moduleExists: false, enabledProfiles: [] } as never,
+    });
     expect(audit.storage.localOnly).toBe(true);
     expect(audit.notCollected.some((s) => s.includes('Terminal output'))).toBe(true);
     expect(audit.github.tokensStored).toBe(false);
@@ -224,6 +228,36 @@ describe('v0.3 shared intelligence services', () => {
     const second = await syncGitHub(client, h.store, { since: '2026-11-29T00:00:00.000Z' });
     expect(second.skipped).toBe(1);
     expect(second.reviewsSynced).toBe(0);
+  });
+
+  it('finds stored ancestor projects from a descendant file path', () => {
+    h.store.upsertProject('C:/dev/alpha', 'alpha', 'scan');
+    expect(h.store.findProjectForPath('C:/dev/alpha/src/main.ts')?.name).toBe('alpha');
+    expect(h.store.findRepositoryForPath('C:/dev/alpha/src/main.ts')).toBeNull();
+  });
+
+  it('matches multiple FTS terms without requiring a literal AND phrase', () => {
+    const repoId = h.store.upsertRepository('C:/dev/x', 'acme/x');
+    h.store.upsertCommit(repoId, 'hash1', 'fix auth flow', 'dev', '2026-11-29T10:00:00.000Z', '2026-11-29T10:00:00.000Z');
+    const results = unifiedSearch(h.context, parseSearchQuery(['fix', 'auth', '--type', 'commit']));
+    expect(results.some((result) => result.title === 'fix auth flow')).toBe(true);
+  });
+
+  it('uses effective cleanup options for both preview and execution', () => {
+    const recent = new Date(h.context.now.getTime() - 10 * 86_400_000).toISOString();
+    h.store.insertCommand({ command: 'recent', cwd: null, executedAt: recent, exitStatus: null, sessionId: 's', source: 'historical' }, 'recent-cmd');
+    const preview = retentionDryRun(h.context, undefined, { olderThanDays: 7 });
+    expect(preview.wouldRemove.terminal_commands).toBe(1);
+    const applied = runCleanup(h.context, { confirm: true, olderThanDays: 7 });
+    expect(applied.removed.terminal_commands).toBe(1);
+    expect(h.store.count('terminal_commands')).toBe(0);
+  });
+
+  it('preserves failed-check counts when check lookup is unavailable', async () => {
+    const noChecks = new MockGitHubClient();
+    noChecks.getCheckRuns = async () => [];
+    await syncGitHub(noChecks, h.store);
+    expect(h.store.listPullRequests()[0].failedChecks).toBe(1);
   });
 
   it('preserves previously synchronized data when discovery fails', async () => {
