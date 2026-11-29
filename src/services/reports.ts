@@ -76,7 +76,7 @@ export function renderReport(data: ReportData, format: ReportFormat): string {
   lines.push(`# DEJAVU Developer Report — ${data.range.toUpperCase()}`);
   lines.push(`Generated: ${data.generatedAt}`);
   lines.push(`Window: ${data.from} → ${data.to}`);
-  if (data.project) lines.push(`Project filter: ${data.project}`);
+  if (data.project) lines.push(`Project filter: ${redact(data.project)}`);
   lines.push('');
   lines.push('## Activity overview');
   const o = data.briefing.overview;
