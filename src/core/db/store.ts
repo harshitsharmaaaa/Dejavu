@@ -771,6 +771,56 @@ export class Store {
     ).get(projectId) as Record<string, unknown>) ?? null;
   }
 
+  upsertWorktree(input: {
+    id: string;
+    repositoryId: string;
+    path: string;
+    branch: string | null;
+    headSha: string | null;
+    isMain: boolean;
+    isDetached: boolean;
+    available: boolean;
+    lastObservedAt: string;
+  }): void {
+    this.db.prepare(
+      `INSERT INTO worktrees
+        (id, repository_id, path, branch, head_sha, is_main, is_detached, available, last_observed_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET
+         branch = excluded.branch, head_sha = excluded.head_sha,
+         is_main = excluded.is_main, is_detached = excluded.is_detached,
+         available = excluded.available, last_observed_at = excluded.last_observed_at`,
+    ).run(
+      input.id, input.repositoryId, input.path, input.branch, input.headSha,
+      input.isMain ? 1 : 0, input.isDetached ? 1 : 0, input.available ? 1 : 0,
+      utc(input.lastObservedAt),
+    );
+  }
+
+  listWorktrees(options: { repositoryId?: string; all?: boolean; limit?: number } = {}): Array<Record<string, unknown>> {
+    const clauses: string[] = [];
+    const values: unknown[] = [];
+    if (options.repositoryId) { clauses.push('repository_id = ?'); values.push(options.repositoryId); }
+    if (!options.all) clauses.push('available = 1');
+    const where = clauses.length > 0 ? ' WHERE ' + clauses.join(' AND ') : '';
+    const limit = Math.max(1, Math.min(500, options.limit || 200));
+    return this.db.prepare(
+      `SELECT w.*, r.full_name AS repository_name,
+              (SELECT pr.number FROM pull_requests pr
+                WHERE pr.repository_id = w.repository_id AND pr.source_branch = w.branch
+                  AND pr.state = 'open' ORDER BY pr.updated_at DESC LIMIT 1) AS open_pr_number
+         FROM worktrees w LEFT JOIN repositories r ON r.id = w.repository_id${where}
+        ORDER BY w.is_main DESC, w.last_observed_at DESC LIMIT ` + limit,
+    ).all(...values) as Array<Record<string, unknown>>;
+  }
+
+  countWorktrees(repositoryId: string): number {
+    const row = this.db.prepare(
+      'SELECT COUNT(*) AS total FROM worktrees WHERE repository_id = ? AND available = 1',
+    ).get(repositoryId) as { total: number };
+    return Number(row.total || 0);
+  }
+
   getHandoff(id: string): Record<string, unknown> | null {
     return (this.db.prepare('SELECT * FROM handoffs WHERE id = ?').get(id) as Record<string, unknown>) ?? null;
   }

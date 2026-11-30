@@ -73,6 +73,28 @@ export function parseBranchRecord(line: string): GitBranchState | null {
   };
 }
 
+export interface BranchTracking {
+  name: string;
+  upstream: string | null;
+  ahead: number;
+  behind: number;
+}
+
+/** Parse one `%(upstream:track)` value such as `[ahead 2, behind 1]`. */
+export function parseBranchTrackingLine(line: string): BranchTracking | null {
+  const parts = line.split('\t');
+  if (parts.length < 2) return null;
+  const track = parts[2] || '';
+  const aheadMatch = /ahead (\d+)/.exec(track);
+  const behindMatch = /behind (\d+)/.exec(track);
+  return {
+    name: parts[0],
+    upstream: parts[1] || null,
+    ahead: aheadMatch ? Number(aheadMatch[1]) : 0,
+    behind: behindMatch ? Number(behindMatch[1]) : 0,
+  };
+}
+
 export interface RepositoryProbe {
   branch: string | null;
   detached: boolean;
@@ -126,6 +148,15 @@ export class GitIntelClient {
     if (!line) return null;
     const [hash, at, ...subject] = line.split('\t');
     return { hash, at: at || null, subject: subject.join('\t') };
+  }
+
+  /** All local branches with upstream divergence in one bounded process call. */
+  async listBranchTracking(repoPath: string): Promise<BranchTracking[]> {
+    const { stdout } = await this.git.run(
+      ['for-each-ref', '--format=%(refname:short)%09%(upstream:short)%09%(upstream:track)', 'refs/heads'],
+      repoPath,
+    );
+    return stdout.split(/\r?\n/).map(parseBranchTrackingLine).filter((entry): entry is BranchTracking => entry !== null);
   }
 
   async aheadBehind(repoPath: string): Promise<{ ahead: number; behind: number } | null> {

@@ -12,6 +12,7 @@ import { registerStatusCommand } from './commands/status.js';
 import { registerDoctorCommand } from './commands/doctor.js';
 import { registerProjectsCommand } from './commands/projects.js';
 import { registerGitCommand } from './commands/git.js';
+import { registerWorktreesCommand } from './commands/worktrees.js';
 import { registerPrsCommand } from './commands/prs.js';
 import { registerAttentionCommand } from './commands/attention.js';
 import { registerTimelineCommand } from './commands/timeline.js';
@@ -42,6 +43,7 @@ export function buildProgram(): Command {
   registerDoctorCommand(program);
   registerProjectsCommand(program);
   registerGitCommand(program);
+  registerWorktreesCommand(program);
   registerPrsCommand(program);
   registerAttentionCommand(program);
   registerTimelineCommand(program);

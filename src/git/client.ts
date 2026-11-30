@@ -76,4 +76,10 @@ export class GitCliClient {
     const { stdout } = await this.run(['remote', 'get-url', 'origin'], repoPath);
     return stdout.trim() || null;
   }
+
+  /** Read-only worktree metadata in stable porcelain format. */
+  async listWorktrees(repoPath: string): Promise<string> {
+    const { stdout } = await this.run(['worktree', 'list', '--porcelain'], repoPath);
+    return stdout;
+  }
 }
