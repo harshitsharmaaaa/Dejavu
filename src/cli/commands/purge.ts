@@ -1,9 +1,21 @@
-import { Command } from 'commander';
+import { Command, InvalidArgumentError } from 'commander';
 import { existsSync, unlinkSync } from 'fs';
 import { withServices } from '../../services/context.js';
 import { databaseStats, runCleanup } from '../../services/database.js';
 import { PURGE_TABLES } from '../../core/db/store.js';
 import { getShellPaths } from '../../shell/powershell.js';
+
+/** Commander parser for --days: a positive integer is the only valid value. */
+export function parsePurgeDays(value: string): number {
+  if (!/^\d+$/.test(value)) {
+    throw new InvalidArgumentError('Expected a positive integer number of days.');
+  }
+  const days = Number(value);
+  if (!Number.isSafeInteger(days) || days <= 0) {
+    throw new InvalidArgumentError('Expected a positive integer number of days.');
+  }
+  return days;
+}
 
 function clearSpool(): boolean {
   const { logPath } = getShellPaths();
@@ -20,15 +32,15 @@ export function registerPurgeCommand(program: Command): void {
   program
     .command('purge')
     .description('Hard-purge collected activity data. Requires explicit confirmation.')
-    .option('--days <days>', 'Only purge events older than N days.', (value: string) => parseInt(value, 10))
+    .option('--days <days>', 'Only purge events older than N days.', parsePurgeDays)
     .option('--dry-run', 'Show what would be removed without deleting anything.')
     .option('--yes', 'Confirm the destructive purge.')
     .action(async (options: { days?: number; dryRun?: boolean; yes?: boolean }) => {
       await withServices(async (context) => {
         const stats = databaseStats(context);
-        const olderThan = options.days && Number.isFinite(options.days)
-          ? new Date(Date.now() - options.days * 86_400_000).toISOString()
-          : null;
+        const olderThan = options.days === undefined
+          ? null
+          : new Date(Date.now() - options.days * 86_400_000).toISOString();
         if (!options.yes || options.dryRun) {
           console.log('PURGE PREVIEW — nothing will be deleted.');
           console.log('Scope: ' + (olderThan ? 'rows older than ' + olderThan : 'all collected activity, including the raw shell spool'));
