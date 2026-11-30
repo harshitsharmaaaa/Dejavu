@@ -8,28 +8,30 @@ on:
 jobs:
   build-and-test:
     runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node-version: ['22', '24']
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: '22'
+          node-version: ${{ matrix.node-version }}
           cache: npm
-      # better-sqlite3 ships ABI-stable N-API prebuilds in the tarball. npm's
-      # automatic node-gyp rebuild fails on hosted Windows runners without the
-      # C++ workload, and is unnecessary here.
+      # better-sqlite3 ships N-API prebuilds in its npm package; DEJAVU has no
+      # install script. No compiler, Python or Visual Studio workload is used.
       - name: Install dependencies
         run: npm ci --ignore-scripts
       - name: Typecheck
         run: npm run typecheck
       - name: Build
         run: npm run build
-      - name: Test
+      - name: Unit and integration tests
         run: npm test
-      - name: Package contents check
-        run: npm pack --dry-run
 
-  cross-platform-tests:
-    runs-on: ubuntu-latest
+  release-artifact:
+    runs-on: windows-latest
+    needs: build-and-test
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -38,4 +40,96 @@ jobs:
           cache: npm
       - run: npm ci --ignore-scripts
       - run: npm run build
-      - run: npm test
+
+      - name: Pack the actual npm artifact
+        run: |
+          $tarball = (npm pack | Select-Object -Last 1)
+          if (-not (Test-Path $tarball)) { throw "npm pack did not produce a tarball" }
+          "DEJAVU_TARBALL=$tarball" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dejavu-terminal-npm-package
+          path: ${{ env.DEJAVU_TARBALL }}
+
+      - name: Install tarball into a fresh prefix with a fresh npm cache
+        run: |
+          $prefix = Join-Path $env:RUNNER_TEMP 'dejavu-install'
+          $cache = Join-Path $env:RUNNER_TEMP 'dejavu-npm-cache'
+          New-Item -ItemType Directory -Force -Path $prefix, $cache | Out-Null
+          npm install --prefix $prefix --cache $cache $env:DEJAVU_TARBALL
+          "DEJAVU_PREFIX=$prefix" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Verify no development-only files are required
+        run: |
+          $app = Join-Path $env:DEJAVU_PREFIX 'node_modules\dejavu-terminal'
+          if (Test-Path (Join-Path $app 'src')) { throw 'Published package contains src/' }
+          if (Get-ChildItem -Recurse -Filter '*.ts' -Path $app) { throw 'Published package contains TypeScript sources' }
+          $modules = Join-Path $env:DEJAVU_PREFIX 'node_modules'
+          if (Test-Path (Join-Path $modules 'typescript')) { throw 'Published tree contains typescript' }
+          if (Test-Path (Join-Path $modules 'vitest')) { throw 'Published tree contains vitest' }
+
+      - name: Native SQLite validation (construct a real database)
+        run: |
+          Push-Location $env:DEJAVU_PREFIX
+          node -e "const D=require('better-sqlite3');const db=new D(':memory:');const v=db.prepare('select sqlite_version() v').get().v;db.exec('create table t(a text)');db.prepare('insert into t values (?)').run('ok');if(db.prepare('select a from t').get().a!=='ok')process.exit(1);console.log('native sqlite ok',v);db.close()"
+          Pop-Location
+
+      - name: Run installed CLI, initialize isolated database and run Git E2E
+        run: |
+          $cli = Join-Path $env:DEJAVU_PREFIX 'node_modules\dejavu-terminal\dist\index.js'
+          $data = Join-Path $env:RUNNER_TEMP 'dejavu-appdata'
+          $repo = Join-Path $env:RUNNER_TEMP 'dejavu-e2e-repo'
+          $env:APPDATA = $data
+          $env:USERPROFILE = Join-Path $env:RUNNER_TEMP 'dejavu-profile'
+          New-Item -ItemType Directory -Force -Path $data, $repo, $env:USERPROFILE | Out-Null
+          node $cli --version
+          node $cli --help
+          node $cli doctor
+
+          Push-Location $repo
+          git init -q
+          git config user.email ci@example.invalid
+          git config user.name 'CI Audit'
+          Set-Content -Path 'alpha.txt' -Value 'alpha'
+          git add .
+          git commit -q -m 'feat: initial commit'
+          Pop-Location
+
+          node $cli init --non-interactive --scan-root $repo --skip-github --skip-shell --skip-history
+          node $cli briefing
+          node $cli recall
+          node $cli projects
+          node $cli contributions
+          node $cli sessions
+          node $cli timeline
+          node $cli search alpha
+          node $cli status
+          node $cli db stats
+          node $cli db integrity
+
+          $backup = Join-Path $env:RUNNER_TEMP 'dejavu-backup.db'
+          node $cli backup --output $backup
+          if (-not (Test-Path $backup)) { throw 'backup was not created' }
+          node $cli restore $backup --yes
+          node $cli db integrity
+          if (-not ((node $cli search alpha | Out-String) -match 'RESULTS')) { throw 'search after restore returned no results' }
+
+  unsupported-platform-guard:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm ci --ignore-scripts
+      - run: npm run build
+      - name: Unsupported OS fails early with a clear message
+        shell: bash
+        run: |
+          set +e
+          output=$(node dist/index.js --version 2>&1)
+          code=$?
+          set -e
+          echo "$output"
+          if [ "$code" -eq 0 ]; then echo "expected non-zero exit on Linux"; exit 1; fi
+          echo "$output" | grep -q "Windows-only" || { echo "missing Windows-only message"; exit 1; }
