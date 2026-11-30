@@ -8,6 +8,7 @@ import type { ServiceContext } from './context.js';
 import { GitCliClient } from '../git/client.js';
 import { parseWorktreePorcelain, type WorktreeEntry } from '../git/worktrees.js';
 import { redactSecrets } from '../core/secrets/redaction.js';
+import { isSuppressed } from './privacyControl.js';
 
 /** Case-insensitive Windows path normalization with forward slashes. */
 export function normalizeWorktreePath(value: string): string {
@@ -81,6 +82,13 @@ export async function discoverWorktrees(
     'Linked worktrees are attached to the matched repository identity, not indexed as new projects.',
   ];
   const repo = context.store.findRepositoryForPath(repoPath);
+  if (isSuppressed(context.store, repoPath)) {
+    return {
+      repository: repo?.fullName ?? null, availability: 'unavailable',
+      reason: 'Repository is excluded or opted out of tracking; worktrees were not collected.',
+      worktrees: [], notes,
+    };
+  }
   if (!existsSync(repoPath)) {
     return {
       repository: repo?.fullName ?? null, availability: 'unavailable',

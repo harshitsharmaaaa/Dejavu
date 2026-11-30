@@ -9,6 +9,7 @@ import type { ProjectMatch } from './projects.js';
 import { classifyFreshness, type Freshness } from './time.js';
 import { generateId } from '../core/ids/ids.js';
 import { redactSecrets } from '../core/secrets/redaction.js';
+import { isSuppressed } from './privacyControl.js';
 
 export type LifecycleState = 'active' | 'paused' | 'waiting' | 'dormant' | 'unknown';
 export type LifecycleConfidence = 'high' | 'medium' | 'low' | 'unknown';
@@ -58,6 +59,14 @@ export function classifyProject(
   options: LifecycleOptions = {},
 ): ProjectStateReport {
   const now = options.now || context.now;
+  if (isSuppressed(context.store, project.path)) {
+    return {
+      project, state: 'unknown',
+      reason: 'Project is excluded or opted out of tracking; no classification was inferred.',
+      evidence: [], confidence: 'unknown', freshness: 'unknown',
+      missingSources: ['all: project is suppressed by privacy controls'], classifiedAt: now.toISOString(),
+    };
+  }
   const activeDays = options.activeDays ?? LIFECYCLE_THRESHOLDS.activeDays;
   const dormantDays = options.dormantDays ?? LIFECYCLE_THRESHOLDS.dormantDays;
   const evidence: LifecycleEvidence[] = [];

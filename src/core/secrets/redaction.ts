@@ -19,7 +19,11 @@ const SECRET_PATTERNS: RegExp[] = [
   // Connection strings with embedded credentials.
   /([A-Za-z][A-Za-z0-9+.-]*:\/\/)[^\s:@/]+:[^\s@/]+@[^\s/]+/g,
   // Common secret assignments, including AWS secret access keys.
-  /\b(password|passwd|secret|token|api[_-]?key|access[_-]?key|client[_-]?secret|aws_secret_access_key)\s*[:=]\s*['"]?[^\s'"&;]+/gi,
+  /(?:\b|_)(password|passwd|secret|token|api[_-]?key|access[_-]?key|client[_-]?secret|aws_secret_access_key)\s*[:=]\s*['"]?[^\s'"&;]+/gi,
+  // v0.4 corpus additions: provider access keys and generic credential names.
+  /(AKIA[0-9A-Z]{16})/g,
+  /(xoxe[A-Za-z0-9-]{10,})/g,
+  /(?:\b|_)(?:access[_-]?token|apikey|secret[_-]?key|private[_-]?key|auth[_-]?token)\s*[:=]\s*['"]?[A-Za-z0-9._~+/=-]{8,}/gi,
 ];
 
 export function redactSecrets(input: string): string {

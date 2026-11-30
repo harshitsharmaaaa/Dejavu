@@ -1,0 +1,145 @@
+import { writeFileSync } from 'fs';
+import { join } from 'path';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { createHarness, type TestHarness } from '../support/context.js';
+import {
+  addExclusion, auditStoredRecords, buildPrivacyPreview, forgetProject, formatPrivacyFindings,
+  formatPrivacyPreview, isExcludedPath, isOptedOut, isSuppressed, normalizeExclusionPattern,
+  removeExclusion, setProjectOptOut,
+} from '../../src/services/privacyControl.js';
+import { buildHandoff } from '../../src/services/handoff.js';
+import { classifyProject } from '../../src/services/lifecycle.js';
+import { discoverWorktrees } from '../../src/services/worktrees.js';
+import { JsonlEventIngestion } from '../../src/sources/ingestion.js';
+import { buildProgram } from '../../src/cli/program.js';
+import type { ProjectMatch } from '../../src/services/projects.js';
+
+const NOW = new Date('2026-11-29T12:00:00.000Z');
+
+describe('v0.4 privacy control center', () => {
+  let h: TestHarness;
+  beforeEach(() => { h = createHarness(NOW); });
+  afterEach(() => h.cleanup());
+
+  function project(): ProjectMatch {
+    const id = h.store.upsertProject(h.dir, 'alpha', 'scan');
+    return { id, name: 'alpha', path: h.dir, lastActivityAt: NOW.toISOString(), matchType: 'exact-name' };
+  }
+
+  it('normalizes exclusions and rejects broad or malformed patterns', () => {
+    expect(normalizeExclusionPattern(' C:\\Dev\\Secrets\\ ')).toBe('c:/dev/secrets');
+    expect(normalizeExclusionPattern('*')).toBeNull();
+    expect(normalizeExclusionPattern('C:\\')).toBeNull();
+    expect(normalizeExclusionPattern('')).toBeNull();
+    expect(normalizeExclusionPattern('a\n')).toBeNull();
+  });
+
+  it('adds and removes exclusions from configuration', () => {
+    const path = join(h.dir, 'config.json');
+    const added = addExclusion('secrets', path);
+    expect(added.ok).toBe(true);
+    expect(added.exclusions).toContain('secrets');
+    expect(addExclusion('SECRETS', path).exclusions.filter((item) => item === 'secrets')).toHaveLength(1);
+    expect(removeExclusion('secrets', path).exclusions).not.toContain('secrets');
+    expect(removeExclusion('missing-pattern', path).ok).toBe(false);
+  });
+
+  it('matches excluded paths case-insensitively by segment and path prefix', () => {
+    expect(isExcludedPath('C:\\Dev\\Node_Modules\\pkg', ['node_modules'])).toBe(true);
+    expect(isExcludedPath('c:/dev/SECRETS/file.txt', ['c:\\dev\\secrets'])).toBe(true);
+    expect(isExcludedPath('C:/dev/alpha/src/main.ts', ['node_modules'])).toBe(false);
+    expect(isExcludedPath('C:/development/alpha', ['dev'])).toBe(false);
+  });
+
+  it('enforces per-project opt-out across v0.4 services', async () => {
+    const p = project();
+    expect(isOptedOut(h.store, p.path)).toBe(false);
+    expect(setProjectOptOut(h.store, p.path, true).optedOut).toBe(true);
+    expect(isSuppressed(h.store, p.path)).toBe(true);
+    const handoff = await buildHandoff(h.context, 'alpha', { now: NOW, collectFresh: false });
+    expect(handoff.snapshot).toBeNull();
+    expect(handoff.resolution.reason).toContain('opted out');
+    const state = classifyProject(h.context, p, { now: NOW });
+    expect(state.state).toBe('unknown');
+    expect(state.missingSources.join(' ')).toContain('suppressed');
+    const worktrees = await discoverWorktrees(h.context, p.path, { now: NOW });
+    expect(worktrees.availability).toBe('unavailable');
+    expect(worktrees.reason).toContain('opted out');
+    expect(setProjectOptOut(h.store, p.path, false).optedOut).toBe(false);
+  });
+
+  it('applies exclusions before terminal command persistence', () => {
+    const spool = join(h.dir, 'captured.jsonl');
+    const lines = [
+      JSON.stringify({ kind: 'command', at: NOW.toISOString(), session: 's1', command: 'normal command', cwd: h.dir }),
+      JSON.stringify({ kind: 'command', at: NOW.toISOString(), session: 's1', command: 'secret work', cwd: 'C:/dev/node_modules/pkg' }),
+    ].join('\n') + '\n';
+    writeFileSync(spool, lines, 'utf-8');
+    const result = new JsonlEventIngestion('test_privacy_jsonl').ingest(h.store, spool);
+    expect(result.commandsIngested).toBe(1);
+    expect(h.store.listCommands().map((row) => String(row.command))).toEqual(['normal command']);
+  });
+
+  it('builds a preview from actual configuration, collectors and counts', () => {
+    project();
+    h.store.upsertRepository(h.dir, 'acme/alpha', 'https://github.com/acme/alpha');
+    const preview = buildPrivacyPreview(h.context, undefined, {
+      environment: {
+        ghAvailable: true, ghAuthenticated: false, gitAvailable: true,
+        powershell: { pwshAvailable: true, powershell5Available: true },
+      } as never,
+      shellStatus: { moduleExists: false, enabledProfiles: [] } as never,
+    });
+    const text = formatPrivacyPreview(preview);
+    expect(text).toContain('DEJAVU PRIVACY PREVIEW');
+    expect(text).toContain('NEVER COLLECTED');
+    expect(text).toContain('Source-code contents');
+    expect(preview.categories.some((item) => item.name.includes('Handoff'))).toBe(true);
+    expect(preview.collectors.githubAuthenticated).toBe(false);
+    expect(preview.counts.projects).toBe(1);
+    expect(preview.exclusions.length).toBeGreaterThan(0);
+  });
+
+  it('audits stored records without disclosing secret material', () => {
+    h.store.insertCommand({
+      command: 'token ghp_abcdefghijklmnopqrstuvwxyz1234567890', cwd: h.dir,
+      executedAt: NOW.toISOString(), exitStatus: 0, sessionId: 's1', source: 'prospective',
+    }, 'cmd-secret');
+    // Bypass redaction deliberately to simulate legacy/corrupted records.
+    h.db.prepare('UPDATE terminal_commands SET command = ? WHERE id = ?').run('ghp_abcdefghijklmnopqrstuvwxyz1234567890', 'cmd-secret');
+    const findings = auditStoredRecords(h.context);
+    expect(findings.length).toBeGreaterThan(0);
+    expect(findings[0].recordType).toBe('terminal_commands');
+    const serialized = JSON.stringify(findings) + formatPrivacyFindings(findings);
+    expect(serialized).not.toContain('ghp_abcdefghijklmnopqrstuvwxyz1234567890');
+    expect(h.store.listCommands().length).toBe(1);
+  });
+
+  it('previews project deletion without deleting, then deletes only on explicit confirmation', () => {
+    const p = project();
+    const repoId = h.store.upsertRepository(h.dir, 'acme/alpha', 'https://github.com/acme/alpha');
+    h.store.upsertCommit(repoId, 'hash1', 'Local work', 'dev', NOW.toISOString(), NOW.toISOString());
+    h.store.insertFileEvent({ projectId: p.id, path: join(h.dir, 'src', 'a.ts'), eventType: 'file_modified', occurredAt: NOW.toISOString() });
+    h.store.insertCommand({ command: 'git status', cwd: h.dir, executedAt: NOW.toISOString(), exitStatus: 0, sessionId: 's1', source: 'prospective' }, 'cmd1');
+    const preview = forgetProject(h.context, p, false);
+    expect(preview.applied).toBe(false);
+    expect(preview.preview.file_events).toBe(1);
+    expect(h.store.count('file_events')).toBe(1);
+    const applied = forgetProject(h.context, p, true);
+    expect(applied.applied).toBe(true);
+    expect(h.store.count('file_events')).toBe(0);
+    expect(h.store.count('terminal_commands')).toBe(0);
+    expect(h.store.count('commits')).toBe(0);
+    expect(h.store.count('repositories')).toBe(1);
+    expect(applied.preserved.join(' ')).toContain('repositories');
+  });
+
+  it('registers the privacy control subcommands', () => {
+    const privacy = buildProgram().commands.find((item) => item.name() === 'privacy');
+    expect(privacy).toBeDefined();
+    const names = privacy!.commands.map((item) => item.name());
+    expect(names).toEqual(expect.arrayContaining(['preview', 'audit', 'exclude', 'opt-out', 'forget']));
+    expect(privacy!.commands.find((item) => item.name() === 'exclude')!.commands.map((item) => item.name()))
+      .toEqual(expect.arrayContaining(['list', 'add', 'remove']));
+  });
+});
