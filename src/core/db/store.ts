@@ -735,6 +735,42 @@ export class Store {
     );
   }
 
+  insertProjectState(input: {
+    id: string;
+    projectId: string;
+    state: string;
+    reason: string;
+    evidenceJson: string;
+    confidence: string;
+    freshness: string;
+    missingSourcesJson: string;
+    observedAt: string;
+    createdAt: string;
+  }): void {
+    this.db.prepare(
+      `INSERT INTO project_states
+        (id, project_id, state, reason, evidence_json, confidence, freshness,
+         missing_sources_json, observed_at, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      input.id, input.projectId, input.state, input.reason, input.evidenceJson,
+      input.confidence, input.freshness, input.missingSourcesJson,
+      utc(input.observedAt), utc(input.createdAt),
+    );
+  }
+
+  listProjectStates(projectId: string, limit = 50): Array<Record<string, unknown>> {
+    return this.db.prepare(
+      'SELECT * FROM project_states WHERE project_id = ? ORDER BY created_at DESC LIMIT ?',
+    ).all(projectId, Math.max(1, Math.min(500, limit))) as Array<Record<string, unknown>>;
+  }
+
+  getLatestProjectState(projectId: string): Record<string, unknown> | null {
+    return (this.db.prepare(
+      'SELECT * FROM project_states WHERE project_id = ? ORDER BY created_at DESC, id DESC LIMIT 1',
+    ).get(projectId) as Record<string, unknown>) ?? null;
+  }
+
   getHandoff(id: string): Record<string, unknown> | null {
     return (this.db.prepare('SELECT * FROM handoffs WHERE id = ?').get(id) as Record<string, unknown>) ?? null;
   }
