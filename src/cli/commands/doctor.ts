@@ -2,12 +2,15 @@ import { Command } from 'commander';
 import { withServices } from '../../services/context.js';
 import { buildDiagnostics } from '../../services/diagnostics.js';
 import { redactSecrets } from '../../core/secrets/redaction.js';
+import { buildSyncStatus, formatSyncStatus } from '../../services/syncStatus.js';
+import { buildPrivacyPreview, formatPrivacyPreview } from '../../services/privacyControl.js';
 
 export function registerDoctorCommand(program: Command): void {
   program
     .command('doctor')
     .description('Run diagnostics with honest status levels and actionable suggestions.')
-    .action(async () => {
+    .option('--verbose', 'Include synchronization status and a privacy collection preview.')
+    .action(async (options: { verbose?: boolean }) => {
       // Even a broken/missing database must not prevent environment checks
       // from running. Turn connection failures into diagnostic results.
       let report;
@@ -27,5 +30,15 @@ export function registerDoctorCommand(program: Command): void {
       if (report.summary.error > 0) console.log('\nErrors must be resolved before all features are available.');
       else if (report.summary.warning > 0) console.log('\nCore features are available; address warnings to enable everything.');
       else console.log('\nNo errors or warnings detected.');
+      if (options.verbose) {
+        try {
+          await withServices(async (context) => {
+            console.log('\n' + formatSyncStatus(buildSyncStatus(context)));
+            console.log('\n' + formatPrivacyPreview(buildPrivacyPreview(context)));
+          });
+        } catch (error) {
+          console.log('\nVerbose diagnostics unavailable: ' + redactSecrets(String(error)));
+        }
+      }
     });
 }

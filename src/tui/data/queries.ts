@@ -14,6 +14,10 @@ import { getDatabasePath } from '../../core/paths/paths.js';
 import { getShellStatus } from '../../shell/powershell.js';
 import { isAdminCommand, isFixturePath } from '../lib/filters.js';
 import { localDateKey, normalizeQuery } from '../lib/search.js';
+import { loadConfig } from '../../core/config/config.js';
+import { getStoredHandoff } from '../../services/handoff.js';
+import { classifyAllProjects } from '../../services/lifecycle.js';
+import type { ContextIntelligence } from '../types.js';
 import type {
   AttentionItem,
   BranchRecord,
@@ -103,6 +107,46 @@ export function emptySnapshot(): DashboardSnapshot {
     tracking: { isEnabled: false, isPaused: false },
     github: { lastSyncAt: null, hasData: false, isStale: true, syncedPrs: 0, syncedReviews: 0, syncedChecks: 0 },
     health: { database: 'unknown', github: 'unknown', tracking: 'unknown' },
+    context: {
+      handoff: null, lifecycle: {}, worktreeCount: 0, handoffCount: 0,
+      sync: { partial: false, lastSuccessAt: null, pending: 0 }, exclusions: 0,
+    },
+  };
+}
+
+/** v0.4 context intelligence: bounded, service-backed, no new SQL in views. */
+function contextForSnapshot(store: Store, db: Db): ContextIntelligence {
+  const now = new Date();
+  const context = { store, db, dbPath: getDatabasePath(), now };
+  const stored = getStoredHandoff(context);
+  const handoff = stored?.snapshot ? {
+    projectName: stored.snapshot.project.name,
+    branch: stored.snapshot.workingState.branch,
+    generatedAt: stored.createdAt,
+    confidence: stored.confidence,
+    freshness: stored.freshness,
+    nextSteps: stored.snapshot.continuation.nextSteps.slice(0, 3),
+  } : null;
+  const lifecycle: ContextIntelligence['lifecycle'] = {};
+  for (const report of classifyAllProjects(context, { now }).slice(0, 25)) {
+    lifecycle[report.project.id] = { state: report.state, reason: report.reason, confidence: report.confidence };
+  }
+  const worktreeCount = Number(
+    (db.prepare('SELECT COUNT(*) AS total FROM worktrees WHERE available = 1').get() as { total: number }).total || 0,
+  );
+  const checkpoints = db.prepare('SELECT status, last_success_at FROM sync_checkpoints LIMIT 50').all() as Row[];
+  const successes = checkpoints.map((row) => nullableText(row.last_success_at)).filter((value): value is string => value !== null);
+  return {
+    handoff,
+    lifecycle,
+    worktreeCount,
+    handoffCount: store.count('handoffs'),
+    sync: {
+      partial: checkpoints.some((row) => text(row.status) !== 'ok' && text(row.status) !== 'unknown'),
+      lastSuccessAt: successes.sort((a, b) => b.localeCompare(a))[0] ?? null,
+      pending: checkpoints.filter((row) => text(row.status) === 'partial' || text(row.status) === 'error').length,
+    },
+    exclusions: loadConfig().exclusions.length,
   };
 }
 
@@ -371,6 +415,7 @@ export function loadSnapshot(): DashboardSnapshot {
       tracking: { isEnabled: shellStatus.isEnabled, isPaused: shellStatus.isPaused },
       github: { lastSyncAt, hasData, isStale, syncedPrs, syncedReviews, syncedChecks },
       health,
+      context: contextForSnapshot(store, db),
     };
   } catch {
     const empty = emptySnapshot();

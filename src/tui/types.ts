@@ -174,6 +174,23 @@ export interface DashboardCounts {
   checkRuns: number;
 }
 
+/** v0.4 context intelligence, loaded through services by queries.ts. */
+export interface ContextIntelligence {
+  handoff: {
+    projectName: string;
+    branch: string | null;
+    generatedAt: string;
+    confidence: string;
+    freshness: string;
+    nextSteps: string[];
+  } | null;
+  lifecycle: Record<string, { state: string; reason: string; confidence: string }>;
+  worktreeCount: number;
+  handoffCount: number;
+  sync: { partial: boolean; lastSuccessAt: string | null; pending: number };
+  exclusions: number;
+}
+
 export interface DashboardSnapshot {
   generatedAt: string;
   dbPath: string;
@@ -199,6 +216,7 @@ export interface DashboardSnapshot {
     syncedChecks: number;
   };
   health: { database: HealthState; github: HealthState; tracking: HealthState };
+  context: ContextIntelligence;
 }
 
 export interface SearchResult {

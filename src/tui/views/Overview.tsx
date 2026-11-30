@@ -140,7 +140,14 @@ export function Overview({ data, layout }: { data: DashboardSnapshot; layout: La
     <Box flexDirection="column" width={width} height={contentHeight} paddingX={1} overflowY="hidden">
       <Text bold color={palette.text}>OVERVIEW</Text>
       <Text color={palette.textMuted}>Your development workspace · {dateLabel}</Text>
-      <Text color={palette.textFaint}>Here is what is happening across your local projects.</Text>
+      <Text color={palette.textFaint} wrap="truncate-end">
+        {truncate(
+          data.context.handoff
+            ? `Handoff: ${data.context.handoff.projectName} · ${data.context.handoff.branch || 'no branch'} · ${data.context.handoff.confidence}/${data.context.handoff.freshness} · ${data.context.worktreeCount} worktree(s)`
+            : `No handoff recorded yet · ${data.context.worktreeCount} worktree(s) observed`,
+          Math.max(20, width - 4),
+        )}
+      </Text>
 
       <Box flexDirection="column" marginTop={1}>
         {cardRows.map((row, rowIndex) => (

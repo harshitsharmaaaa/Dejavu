@@ -55,8 +55,9 @@ export function Projects({
       ];
 
   const rows: TableCell[][] = visible.map((project) => {
-    const status = project.commitCount > 0 ? 'Indexed' : project.openPrCount > 0 ? 'PR only' : 'No local data';
-    const tone = project.commitCount > 0 ? 'success' : project.openPrCount > 0 ? 'warning' : 'muted';
+    const lifecycleState = data.context.lifecycle[project.id]?.state;
+    const status = [project.commitCount > 0 ? 'Indexed' : project.openPrCount > 0 ? 'PR only' : 'No local data', lifecycleState].filter(Boolean).join(' · ');
+    const tone = lifecycleState === 'waiting' ? 'warning' : project.commitCount > 0 ? 'success' : project.openPrCount > 0 ? 'warning' : 'muted';
     return columns.length === 5
       ? [
           { text: project.name, tone: 'primary', bold: true },
@@ -80,7 +81,12 @@ export function Projects({
         <Text bold color={palette.text}>PROJECTS</Text>
         <Text color={palette.textMuted}>{items.length} repositor{items.length === 1 ? 'y' : 'ies'}</Text>
       </Box>
-      <Text color={palette.textFaint}>All discovered repositories · genuine projects only</Text>
+      <Text color={palette.textFaint} wrap="truncate-end">
+        {truncate(
+          `Genuine projects only · ${Object.values(data.context.lifecycle).filter((item) => item.state === 'active').length} active · ${Object.values(data.context.lifecycle).filter((item) => item.state === 'waiting').length} waiting`,
+          inner,
+        )}
+      </Text>
 
       <Box flexDirection="row" gap={1} marginTop={1}>
         {TABS.map((tab, index) => (

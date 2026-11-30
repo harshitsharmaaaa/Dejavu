@@ -37,6 +37,9 @@ export function Diagnostics({ data, layout }: { data: DashboardSnapshot; layout:
           <Row label="GitHub sync" value={data.github.lastSyncAt ? relativeTime(data.github.lastSyncAt) : 'never'} tone={data.github.isStale ? 'warning' : 'success'} />
           <Row label="Tracking" value={data.tracking.isEnabled ? (data.tracking.isPaused ? 'paused' : 'active') : 'disabled'} tone={data.tracking.isPaused ? 'warning' : 'secondary'} />
           <Row label="Snapshotted at" value={relativeTime(data.generatedAt)} />
+          <Row label="Sync checkpoints" value={data.context.sync.partial ? 'partial — incomplete work' : data.context.sync.pending > 0 ? `${data.context.sync.pending} pending` : 'no partial checkpoint'} tone={data.context.sync.partial ? 'warning' : 'success'} />
+          <Row label="Last sync success" value={data.context.sync.lastSuccessAt ? relativeTime(data.context.sync.lastSuccessAt) : 'never recorded'} />
+          <Row label="Worktrees / handoffs" value={`${data.context.worktreeCount} / ${data.context.handoffCount}`} />
         </Panel>
 
         <Panel title="Data integrity" width={inner} height={panelHeight} tone="warning">
