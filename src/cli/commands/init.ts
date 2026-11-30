@@ -6,6 +6,7 @@ import { Store } from '../../core/db/store.js';
 import { detectEnvironment } from '../../core/env/detect.js';
 import { redactSecrets } from '../../core/secrets/redaction.js';
 import { getDefaultScanRoots, loadConfig, saveConfig } from '../../core/config/config.js';
+import { gitHubSlugFromRemoteUrl } from '../../core/repositories/remote.js';
 import { discoverGitRepos } from '../../core/discovery.js';
 import { historyCommandId, PowerShellHistoryCollector } from '../../sources/history.js';
 import { GitCliClient } from '../../git/client.js';
@@ -160,7 +161,7 @@ export async function runInit(options: InitOptions = {}): Promise<void> {
       try {
         const projectId = store.upsertProject(project.path, project.name, 'scan');
         const remoteUrl = await git.getRemoteUrl(project.path).catch(() => null);
-        const fullName = remoteUrl || 'local/' + project.name;
+        const fullName = gitHubSlugFromRemoteUrl(remoteUrl) || remoteUrl || 'local/' + project.name;
         const currentBranch = await git.getCurrentBranch(project.path).catch(() => null);
         const repositoryId = store.upsertRepository(project.path, fullName, remoteUrl, currentBranch);
 

@@ -3,6 +3,7 @@ import { generateId } from '../ids/ids.js';
 import { nowUTC } from '../time/time.js';
 import type { PullRequest } from '../../github/types.js';
 import type { RawCommandEvent } from '../../sources/types.js';
+import { gitHubSlugFromRemoteUrl } from '../repositories/remote.js';
 
 /** Tables cleared by `purge` with no date window (child rows before parents). */
 export const PURGE_TABLES = [
@@ -297,11 +298,28 @@ export class Store {
 
   upsertPullRequest(pr: PullRequest): string {
     let repositoryId = pr.repositoryId;
-    const existingRepo = this.db.prepare(
-      'SELECT id FROM repositories WHERE full_name = ? OR id = ? LIMIT 1',
-    ).get(pr.repositoryFullName, pr.repositoryId) as { id: string } | undefined;
+    // A local clone may have been indexed with a raw remote URL as its full
+    // name, while gh reports the owner/repo slug. Match by either identity,
+    // preferring local rows over remote-only rows created by older versions.
+    const candidates = this.db.prepare(
+      'SELECT id, full_name, local_path, remote_url FROM repositories',
+    ).all() as Array<{ id: string; full_name: string; local_path: string | null; remote_url: string | null }>;
+    const isLocal = (row: { local_path: string | null }): boolean =>
+      Boolean(row.local_path && !row.local_path.startsWith('remote:'));
+    candidates.sort((a, b) => Number(isLocal(b)) - Number(isLocal(a)));
+    const existingRepo = candidates.find((row) =>
+      row.full_name === pr.repositoryFullName ||
+      row.id === pr.repositoryId ||
+      gitHubSlugFromRemoteUrl(row.remote_url) === pr.repositoryFullName ||
+      gitHubSlugFromRemoteUrl(row.full_name) === pr.repositoryFullName,
+    );
     if (existingRepo) {
       repositoryId = existingRepo.id;
+      if (existingRepo.full_name !== pr.repositoryFullName) {
+        this.db.prepare('UPDATE repositories SET full_name = ?, updated_at = ? WHERE id = ?').run(
+          pr.repositoryFullName, nowUTC().toISOString(), existingRepo.id,
+        );
+      }
     } else {
       repositoryId = generateId('repo');
       const now = nowUTC().toISOString();
