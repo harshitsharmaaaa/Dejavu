@@ -1,6 +1,10 @@
 import { Command } from 'commander';
 import { withServices } from '../../services/context.js';
 import { buildProjectContext, buildProjectHistory, resolveProject } from '../../services/projects.js';
+import {
+  classifyAllProjects, classifyProject, formatProjectState, getProjectStateHistory, recordProjectState,
+  type LifecycleState,
+} from '../../services/lifecycle.js';
 import { formatLocalTimestamp } from '../../core/time/time.js';
 
 export function registerProjectsCommand(program: Command): void {
@@ -8,15 +12,27 @@ export function registerProjectsCommand(program: Command): void {
     .command('projects')
     .description('List discovered projects.')
     .option('--search <query>', 'Filter projects by name.')
-    .action(async (options: { search?: string }) => {
-      await withServices(async ({ store }) => {
-        let rows = store.listProjects();
+    .option('--attention', 'Prioritize projects with evidence-based attention signals and show lifecycle state.')
+    .action(async (options: { search?: string; attention?: boolean }) => {
+      await withServices(async (context) => {
+        let rows = context.store.listProjects();
         if (options.search) {
           const needle = options.search.toLowerCase();
           rows = rows.filter((row) => row.name.toLowerCase().includes(needle) || row.path.toLowerCase().includes(needle));
         }
         if (rows.length === 0) {
           console.log('No projects discovered. Run `dejavu init` first.');
+          return;
+        }
+        if (options.attention) {
+          const priority: Record<LifecycleState, number> = { waiting: 0, active: 1, paused: 2, dormant: 3, unknown: 4 };
+          const states = classifyAllProjects(context, { now: context.now })
+            .sort((a, b) => priority[a.state] - priority[b.state] || b.classifiedAt.localeCompare(a.classifiedAt));
+          console.log('PROJECT\tSTATE\tLAST ACTIVITY\tCONFIDENCE\tREASON');
+          for (const item of states) {
+            const last = item.project.lastActivityAt ? formatLocalTimestamp(new Date(item.project.lastActivityAt)) : 'unknown';
+            console.log(`${item.project.name}\t${item.state}\t${last}\t${item.confidence}\t${item.reason}`);
+          }
           return;
         }
         console.log('PROJECT\tPATH\tLAST ACTIVITY');
@@ -31,11 +47,12 @@ export function registerProjectsCommand(program: Command): void {
     .command('project')
     .description('Show project context, history, sessions, PRs or timeline.')
     .argument('<name>', 'Project name or path fragment.')
-    .option('--history', 'Show project history and milestones.')
+    .option('--history', 'Show project history, milestones and recorded lifecycle state changes.')
+    .option('--state', 'Show the evidence-based lifecycle state and why it was selected.')
     .option('--sessions', 'Show sessions associated with the project.')
     .option('--prs', 'Show pull requests associated with the project.')
     .option('--timeline', 'Show the full project activity timeline.')
-    .action(async (name: string, options: { history?: boolean; sessions?: boolean; prs?: boolean; timeline?: boolean }) => {
+    .action(async (name: string, options: { history?: boolean; state?: boolean; sessions?: boolean; prs?: boolean; timeline?: boolean }) => {
       await withServices(async (context) => {
         const resolution = resolveProject(context, name);
         if (!resolution.selected) {
@@ -54,11 +71,24 @@ export function registerProjectsCommand(program: Command): void {
         console.log(`Working tree: ${data.git.workingTreeStatus}`);
         console.log(`Sync status: ${data.syncStatus.lastSyncAt || 'never synchronized'}`);
 
+        if (options.state) {
+          const report = classifyProject(context, project, { now: context.now });
+          recordProjectState(context, report);
+          console.log('\n' + formatProjectState(report));
+        }
+
         if (options.history || options.timeline) {
           const history = buildProjectHistory(context, project);
           console.log('\nMILESTONES');
           if (history.milestones.length === 0) console.log('  No artificial milestones created from unavailable data.');
           else for (const milestone of history.milestones) console.log(`  ${milestone.at}  ${milestone.kind}  ${milestone.label} — ${milestone.detail}`);
+          const states = getProjectStateHistory(context, project.id, 30);
+          console.log('\nRECORDED LIFECYCLE STATES');
+          if (states.length === 0) console.log('  No state observations recorded yet; run `dejavu project <name> --state` to record one.');
+          else for (const item of states) {
+            console.log(`  ${item.createdAt}  ${item.state}  ${item.reason}`);
+            for (const evidence of item.evidence.slice(0, 5)) console.log(`    ${evidence.at}  ${evidence.source}  ${evidence.detail}`);
+          }
         }
         if (options.timeline) {
           const history = buildProjectHistory(context, project);
