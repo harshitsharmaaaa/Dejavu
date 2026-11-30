@@ -1,3 +1,4 @@
+import { spawnSync } from 'child_process';
 import { existsSync, mkdirSync, readFileSync, writeFileSync, unlinkSync } from 'fs';
 import { join } from 'path';
 import { homedir } from 'os';
@@ -32,6 +33,22 @@ export function getShellPaths(): { modulePath: string; logPath: string; pausePat
     logPath: join(dir, 'captured.jsonl'),
     pausePath: join(dir, 'paused'),
   };
+}
+
+/** True only when a real PowerShell host exists on a supported Windows host. */
+export function isPowerShellAvailable(): boolean {
+  if (process.platform !== 'win32') return false;
+  for (const command of ['pwsh', 'powershell']) {
+    try {
+      const result = spawnSync(command, ['-NoProfile', '-Command', '$PSVersionTable.PSVersion.ToString()'], {
+        encoding: 'utf-8', timeout: 1500, maxBuffer: 256 * 1024, windowsHide: true,
+      });
+      if (!result.error && result.status === 0) return true;
+    } catch {
+      // Try the next host.
+    }
+  }
+  return false;
 }
 
 export function isShellTrackingPaused(): boolean {
@@ -86,6 +103,27 @@ export function buildModule(logPath: string, pausePath: string): string {
     '    if (-not (Test-Path $logDir)) { [System.IO.Directory]::CreateDirectory($logDir) | Out-Null }',
     '    Add-Content -Path $script:DejavuLogPath -Value $djStartEntry -ErrorAction SilentlyContinue',
     '  } catch {}',
+    // Redact at capture time: secrets must never reach the on-disk spool.
+    '$script:DejavuSecretPatterns = @(',
+    "  'gh[pousr]_[A-Za-z0-9]{20,}',",
+    "  'github_pat_[A-Za-z0-9_]{20,}',",
+    "  'sk-ant-[A-Za-z0-9_-]{16,}',",
+    "  'sk-[A-Za-z0-9_-]{20,}',",
+    "  'xox[baprs]-[A-Za-z0-9-]{10,}',",
+    "  'eyJ[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}',",
+    "  'Bearer\\s+[A-Za-z0-9._~+/=-]{10,}',",
+    "  '[A-Za-z][A-Za-z0-9+.-]*://[^\\s:@/]+:[^\\s@/]+@[^\\s/]+',",
+    "  '(password|passwd|secret|token|api[_-]?key|access[_-]?key|client[_-]?secret|aws_secret_access_key)\\s*[:=]\\s*[^\\s;&]+'",
+    ')',
+    '$script:DejavuRedact = {',
+    '  param([string]$Text)',
+    '  if (-not $Text) { return $Text }',
+    '  $result = $Text',
+    '  foreach ($pattern in $script:DejavuSecretPatterns) {',
+    '    $result = [regex]::Replace($result, $pattern, "[REDACTED]", "IgnoreCase")',
+    '  }',
+    '  return $result',
+    '}',
     '  $script:DejavuPreviousPrompt = $function:prompt',
     '  function global:prompt {',
     '    if (-not (Test-Path $script:DejavuPauseFile)) {',
@@ -115,7 +153,7 @@ export function buildModule(logPath: string, pausePath: string): string {
     '      $djEntry = [ordered]@{',
     '        kind = "command"',
     '        at = [DateTime]::UtcNow.ToString("o")',
-    '        command = $line',
+    '        command = & $script:DejavuRedact $line',
     '        cwd = (Get-Location).Path',
     '        session = $script:DejavuSessionId',
     '      } | ConvertTo-Json -Compress',

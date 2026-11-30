@@ -1,6 +1,7 @@
 import { Command } from 'commander';
 import { withServices } from '../../services/context.js';
 import { buildDiagnostics } from '../../services/diagnostics.js';
+import { redactSecrets } from '../../core/secrets/redaction.js';
 
 export function registerDoctorCommand(program: Command): void {
   program
@@ -17,8 +18,8 @@ export function registerDoctorCommand(program: Command): void {
       }
       console.log('DEJAVU DIAGNOSTICS\n');
       for (const check of report.checks) {
-        console.log(`[${check.status.toUpperCase().padEnd(14)}] ${check.name.padEnd(26)} ${check.detail}`);
-        if (check.suggestion) console.log(`                 -> ${check.suggestion}`);
+        console.log(`[${check.status.toUpperCase().padEnd(14)}] ${check.name.padEnd(26)} ${redactSecrets(check.detail)}`);
+        if (check.suggestion) console.log(`                 -> ${redactSecrets(check.suggestion)}`);
       }
       console.log('\nSUMMARY');
       for (const [status, count] of Object.entries(report.summary)) console.log(`  ${status}: ${count}`);

@@ -4,7 +4,7 @@ import { tmpdir } from 'os';
 import { join } from 'path';
 import Database from 'better-sqlite3';
 import { runMigrations } from '../../src/core/db/migrations.js';
-import { Store } from '../../src/core/db/store.js';
+import { PURGE_TABLES, Store } from '../../src/core/db/store.js';
 
 describe('Store persistence', () => {
   let dir: string;
@@ -63,5 +63,32 @@ describe('Store persistence', () => {
     runMigrations(db);
     const rowsAfter = db.prepare('SELECT name FROM _migrations').all() as Array<{ name: string }>;
     expect(rowsAfter.length).toBe(countBefore);
+  });
+
+  it('purges every collected table transactionally while preserving identity rows', () => {
+    const projectId = store.upsertProject('/projects/purge-me', 'purge-me', 'scan');
+    const repoId = store.upsertRepository('/projects/purge-me', 'local/purge-me', null, 'main');
+    const now = new Date().toISOString();
+    const insert = (sql: string, ...params: unknown[]) => db.prepare(sql).run(...params);
+
+    insert('INSERT INTO sessions (id, shell, started_at) VALUES (?, ?, ?)', 's1', 'powershell', now);
+    insert('INSERT INTO terminal_commands (id, session_id, command, executed_at, source, created_at) VALUES (?, ?, ?, ?, ?, ?)', 'c1', 's1', 'password=secret123', now, 'shell', now);
+    insert('INSERT INTO activity_events (id, type, occurred_at, project_id, repository_id, source, collected_at) VALUES (?, ?, ?, ?, ?, ?, ?)', 'e1', 'commit', now, projectId, repoId, 'git', now);
+    insert('INSERT INTO commits (id, repository_id, hash, message, committed_at) VALUES (?, ?, ?, ?, ?)', 'cm1', repoId, 'abc123', 'feat: test', now);
+    insert('INSERT INTO branch_observations (id, repository_id, branch, first_seen_at, last_seen_at) VALUES (?, ?, ?, ?, ?)', 'b1', repoId, 'main', now, now);
+    insert('INSERT INTO git_status_observations (id, repository_id, observed_at) VALUES (?, ?, ?)', 'g1', repoId, now);
+    insert('INSERT INTO ingestion_checkpoints (source, file_path, updated_at) VALUES (?, ?, ?)', 'shell', 'captured.jsonl', now);
+    insert('INSERT INTO sync_checkpoints (source, updated_at) VALUES (?, ?)', 'github', now);
+    insert('INSERT INTO sync_metadata (key, value, updated_at) VALUES (?, ?, ?)', 'lastSync', now, now);
+
+    store.purge(null);
+
+    for (const table of PURGE_TABLES) {
+      expect((db.prepare(`SELECT count(*) n FROM ${table}`).get() as { n: number }).n, table).toBe(0);
+    }
+    expect(store.count('projects')).toBe(1);
+    expect(store.count('repositories')).toBe(1);
+    const fk = db.pragma('foreign_key_check') as unknown[];
+    expect(fk.length).toBe(0);
   });
 });

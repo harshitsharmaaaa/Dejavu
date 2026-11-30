@@ -4,6 +4,26 @@ import { nowUTC } from '../time/time.js';
 import type { PullRequest } from '../../github/types.js';
 import type { RawCommandEvent } from '../../sources/types.js';
 
+/** Tables cleared by `purge` with no date window (child rows before parents). */
+export const PURGE_TABLES = [
+  'terminal_commands',
+  'activity_events',
+  'file_events',
+  'reviews',
+  'check_runs',
+  'sessions',
+  'commits',
+  'branch_observations',
+  'git_status_observations',
+  'pull_requests',
+  'ingestion_checkpoints',
+  'sync_checkpoints',
+  'sync_metadata',
+] as const;
+
+/** Deliberately preserved: identities and local settings, not collected activity. */
+export const PURGE_PRESERVED_TABLES = ['projects', 'repositories', 'user_config', '_migrations'] as const;
+
 /**
  * All timestamps are stored as canonical UTC ISO strings. Collectors emit a
  * mix of offsets (Git %cI, .NET "o", GitHub Z), and comparing those strings
@@ -629,21 +649,18 @@ export class Store {
   }
 
   purge(olderThanISO: string | null): void {
-    if (olderThanISO) {
-      this.db.prepare('DELETE FROM terminal_commands WHERE executed_at < ?').run(olderThanISO);
-      this.db.prepare('DELETE FROM activity_events WHERE occurred_at < ?').run(olderThanISO);
-      this.db.prepare('DELETE FROM file_events WHERE occurred_at < ?').run(olderThanISO);
-    } else {
-      this.db.prepare('DELETE FROM terminal_commands').run();
-      this.db.prepare('DELETE FROM activity_events').run();
-      this.db.prepare('DELETE FROM file_events').run();
-      this.db.prepare('DELETE FROM commits').run();
-      this.db.prepare('DELETE FROM branch_observations').run();
-      this.db.prepare('DELETE FROM pull_requests').run();
-      this.db.prepare('DELETE FROM reviews').run();
-      this.db.prepare('DELETE FROM check_runs').run();
-      this.db.prepare('DELETE FROM sessions').run();
-      this.db.prepare('DELETE FROM ingestion_checkpoints').run();
-    }
+    const run = this.db.transaction(() => {
+      if (olderThanISO) {
+        this.db.prepare('DELETE FROM terminal_commands WHERE executed_at < ?').run(olderThanISO);
+        this.db.prepare('DELETE FROM activity_events WHERE occurred_at < ?').run(olderThanISO);
+        this.db.prepare('DELETE FROM file_events WHERE occurred_at < ?').run(olderThanISO);
+      } else {
+        // Child rows first so foreign keys are never violated mid-purge.
+        for (const table of PURGE_TABLES) {
+          this.db.prepare(`DELETE FROM ${table}`).run();
+        }
+      }
+    });
+    run();
   }
 }

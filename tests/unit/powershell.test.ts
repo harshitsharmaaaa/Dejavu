@@ -11,13 +11,18 @@ import {
 
 describe('PowerShell Integration Module', () => {
   let tempDir: string;
+  const originalAppData = process.env.APPDATA;
 
   beforeEach(() => {
     tempDir = join(tmpdir(), 'dejavu-ps-test-' + Date.now() + '-' + Math.random().toString(36).slice(2));
     mkdirSync(tempDir, { recursive: true });
+    // Never let tests touch the developer's real config or pause file.
+    process.env.APPDATA = tempDir;
   });
 
   afterEach(() => {
+    if (originalAppData === undefined) delete process.env.APPDATA;
+    else process.env.APPDATA = originalAppData;
     if (existsSync(tempDir)) {
       rmSync(tempDir, { recursive: true, force: true });
     }
@@ -34,6 +39,14 @@ describe('PowerShell Integration Module', () => {
     expect(code).toContain('Set-PSReadLineOption -AddToHistoryHandler');
     expect(code).toContain('$script:DejavuPreviousPrompt');
     expect(code).toContain('PowerShell.Exiting');
+  });
+
+  it('redacts secrets before writing command text to the spool', () => {
+    const code = buildModule(join(tempDir, 'captured.jsonl'), join(tempDir, 'paused'));
+    expect(code).toContain('$script:DejavuRedact');
+    expect(code).toContain('github_pat_');
+    expect(code).toContain('command = & $script:DejavuRedact $line');
+    expect(code).not.toContain('command = $line');
   });
 
   it('manages pause and resume state correctly', () => {

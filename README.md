@@ -12,12 +12,17 @@ Terminal history, Git history and GitHub notifications live in separate places. 
 
 ## Requirements
 
-- Windows 10/11 (Windows Terminal, PowerShell 7 or Windows PowerShell 5.1)
-- Node.js 22 or newer
-- Git for Windows (for repository indexing)
-- GitHub CLI (`gh`) for PR synchronization (optional; `gh auth login` required)
+- **Windows 10/11 x64 only.** Linux, macOS, ARM64, Bash, Zsh and other platforms are not supported; the CLI fails early with an explicit message.
+- Node.js 22 or newer (install once from nodejs.org; npm is bundled with Node.js)
 
-DEJAVU is developed and tested on Windows. Core store/search/report features also run on other platforms via the cross-platform CI job.
+Everything else is optional and detected automatically:
+
+- Git for Windows — enables repository, branch and commit indexing. DEJAVU still runs without it.
+- GitHub CLI (`gh`) — enables PR synchronization only when installed **and** authenticated (`gh auth login`).
+- Windows PowerShell 5.1 or PowerShell 7 — enables opt-in continuous terminal tracking. Both ship with Windows; PowerShell 7 is not required.
+- An interactive terminal — required only for the full-screen dashboard; all CLI commands work in non-TTY sessions.
+
+No compiler, Python, Visual Studio Build Tools, global TypeScript, local development repository or prebuilt database is needed. `better-sqlite3` installs a Windows prebuilt addon automatically; DEJAVU has no install script and never compiles native code at install time.
 
 ## Installation
 

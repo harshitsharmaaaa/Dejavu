@@ -8,6 +8,7 @@ import { loadConfig } from '../core/config/config.js';
 import { classifyFreshness } from './time.js';
 import { checkIntegrity } from './database.js';
 import { getConfigPath, getDatabasePath } from '../core/paths/paths.js';
+import { containsSuspectedSecret } from '../core/secrets/redaction.js';
 
 export type DiagnosticStatus = 'healthy' | 'warning' | 'error' | 'not-configured' | 'unknown';
 
@@ -25,7 +26,6 @@ export interface DiagnosticsReport {
   secretLeakCheck: 'passed' | 'failed';
 }
 
-const MARKER = /gh[pousr]_[A-Za-z0-9]{20,}|sk-[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|(?:api[_-]?key\s*[:=]\s*)\S+/i;
 
 export function buildDiagnostics(context: ServiceContext | null = null, openError?: string): DiagnosticsReport {
   const checks: DiagnosticCheck[] = [];
@@ -113,8 +113,6 @@ export function buildDiagnostics(context: ServiceContext | null = null, openErro
     !context ? 'Not checked because the database could not be opened.'
       : !eventStaleness ? 'No activity events recorded.' : `Last observed event ${String(eventStaleness.occurred_at)}`,
     !eventStaleness ? 'Run `dejavu init` and `dejavu sync`.' : null);
-  add('npm installation', 'unknown', 'This check depends on how DEJAVU was installed; no claim is made.',
-    'Verify with `npm list -g dejavu-terminal` when installed from npm.');
   add('Terminal compatibility', process.stdout.isTTY ? 'healthy' : 'unknown',
     process.stdout.isTTY ? 'Interactive TTY detected.' : 'Non-TTY output; dashboard falls back to text.',
     null);
@@ -122,7 +120,9 @@ export function buildDiagnostics(context: ServiceContext | null = null, openErro
   const summary: Record<DiagnosticStatus, number> = {
     healthy: 0, warning: 0, error: 0, 'not-configured': 0, unknown: 0,
   };
-  const secretLeakCheck = checks.some((check) => MARKER.test(check.detail)) ? 'failed' : 'passed';
+  const secretLeakCheck = checks.some(
+    (check) => containsSuspectedSecret(check.detail) || containsSuspectedSecret(check.suggestion ?? ''),
+  ) ? 'failed' : 'passed';
   for (const check of checks) summary[check.status]++;
   return { generatedAt: now.toISOString(), checks, summary, secretLeakCheck };
 }
