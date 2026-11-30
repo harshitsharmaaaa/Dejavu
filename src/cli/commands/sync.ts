@@ -1,6 +1,7 @@
 import { Command } from 'commander';
 import { withStore } from './storeHelper.js';
 import { detectEnvironment } from '../../core/env/detect.js';
+import { gitHubSlugFromRemoteUrl } from '../../core/repositories/remote.js';
 import { loadConfig } from '../../core/config/config.js';
 import { discoverGitRepos } from '../../core/discovery.js';
 import { GitCliClient } from '../../git/client.js';
@@ -61,7 +62,11 @@ export function registerSyncCommand(program: Command): void {
                 ]);
                 const now = new Date().toISOString();
                 const repo = store.findRepositoryForPath(proj.path);
-                const repoId = repo ? repo.id : store.upsertRepository(proj.path, 'local/' + proj.name);
+                const remoteUrl = await git.getRemoteUrl(proj.path).catch(() => null);
+                const slug = gitHubSlugFromRemoteUrl(remoteUrl);
+                const repoId = repo
+                  ? repo.id
+                  : store.upsertRepository(proj.path, slug || remoteUrl || 'local/' + proj.name, remoteUrl);
 
                 for (const b of branches) {
                   store.upsertBranchObservation(repoId, b.name, now);
