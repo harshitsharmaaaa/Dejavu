@@ -7,7 +7,7 @@ import { detectEnvironment } from '../../core/env/detect.js';
 import { redactSecrets } from '../../core/secrets/redaction.js';
 import { getDefaultScanRoots, loadConfig, saveConfig } from '../../core/config/config.js';
 import { discoverGitRepos } from '../../core/discovery.js';
-import { PowerShellHistoryCollector } from '../../sources/history.js';
+import { historyCommandId, PowerShellHistoryCollector } from '../../sources/history.js';
 import { GitCliClient } from '../../git/client.js';
 import { GhCliGitHubClient } from '../../github/client.js';
 import { syncGitHub } from '../../github/sync.js';
@@ -119,7 +119,7 @@ export async function runInit(options: InitOptions = {}): Promise<void> {
       const history = await new PowerShellHistoryCollector().import();
       for (const cmd of history.commands) {
         cmd.command = redactSecrets(cmd.command);
-        const cmdId = 'cmd:hist:' + Buffer.from(cmd.command).toString('base64').slice(0, 32);
+        const cmdId = historyCommandId(cmd.command);
         store.insertCommand(cmd, cmdId);
         historyCount++;
       }
