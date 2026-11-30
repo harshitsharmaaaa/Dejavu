@@ -13,8 +13,9 @@ export function getPossibleHistoryPaths(): string[] {
   ];
 }
 
-function hashCommand(cmd: string): string {
-  return createHash('sha256').update(cmd).digest('hex').slice(0, 16);
+/** Stable import ID derived from the entire command, not a short prefix. */
+export function historyCommandId(command: string): string {
+  return 'cmd:hist:' + createHash('sha256').update(command).digest('hex');
 }
 
 export class PowerShellHistoryCollector {
