@@ -1,6 +1,20 @@
 import { Command } from 'commander';
+import { existsSync, unlinkSync } from 'fs';
 import { withServices } from '../../services/context.js';
 import { databaseStats, runCleanup } from '../../services/database.js';
+import { PURGE_TABLES } from '../../core/db/store.js';
+import { getShellPaths } from '../../shell/powershell.js';
+
+function clearSpool(): boolean {
+  const { logPath } = getShellPaths();
+  if (!existsSync(logPath)) return false;
+  try {
+    unlinkSync(logPath);
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 export function registerPurgeCommand(program: Command): void {
   program
@@ -17,10 +31,11 @@ export function registerPurgeCommand(program: Command): void {
           : null;
         if (!options.yes || options.dryRun) {
           console.log('PURGE PREVIEW — nothing will be deleted.');
-          console.log('Scope: ' + (olderThan ? 'rows older than ' + olderThan : 'all activity data'));
-          for (const table of ['terminal_commands', 'activity_events', 'file_events', 'commits', 'pull_requests', 'reviews', 'check_runs', 'sessions']) {
-            console.log(`  ${table}: ${stats.counts[table]} row(s) would be removed`);
+          console.log('Scope: ' + (olderThan ? 'rows older than ' + olderThan : 'all collected activity, including the raw shell spool'));
+          for (const table of PURGE_TABLES) {
+            console.log(`  ${table}: ${stats.counts[table] ?? 0} row(s) would be removed`);
           }
+          console.log('Preserved: projects, repositories, config and migration history.');
           console.log('Pass --yes to confirm. Prefer `dejavu cleanup --dry-run` for retention-based deletion.');
           return;
         }
@@ -31,7 +46,10 @@ export function registerPurgeCommand(program: Command): void {
           for (const [table, count] of Object.entries(result.removed)) console.log(`  ${table}: ${count} row(s) removed`);
         } else {
           context.store.purge(null);
-          console.log('All collected activity data was purged explicitly.');
+          const spoolCleared = clearSpool();
+          console.log('Collected activity purged explicitly: ' + PURGE_TABLES.join(', ') + '.');
+          console.log(spoolCleared ? 'Raw PowerShell spool removed.' : 'Raw PowerShell spool was absent or could not be removed.');
+          console.log('Preserved: projects, repositories, config and migration history.');
         }
       });
     });
