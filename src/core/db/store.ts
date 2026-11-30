@@ -177,6 +177,13 @@ export class Store {
     return id;
   }
 
+  /** Refresh only the identity fields of an indexed local repository. */
+  updateRepositoryIdentity(localPath: string, fullName: string, remoteUrl: string | null): void {
+    this.db.prepare(
+      'UPDATE repositories SET full_name = ?, remote_url = ?, updated_at = ? WHERE local_path = ?',
+    ).run(fullName, remoteUrl, nowUTC().toISOString(), localPath);
+  }
+
   upsertCommit(
     repositoryId: string,
     hash: string,
@@ -307,11 +314,13 @@ export class Store {
     const isLocal = (row: { local_path: string | null }): boolean =>
       Boolean(row.local_path && !row.local_path.startsWith('remote:'));
     candidates.sort((a, b) => Number(isLocal(b)) - Number(isLocal(a)));
+    const target = pr.repositoryFullName.toLowerCase();
+    const sameSlug = (slug: string | null): boolean => slug !== null && slug.toLowerCase() === target;
     const existingRepo = candidates.find((row) =>
-      row.full_name === pr.repositoryFullName ||
+      sameSlug(row.full_name) ||
       row.id === pr.repositoryId ||
-      gitHubSlugFromRemoteUrl(row.remote_url) === pr.repositoryFullName ||
-      gitHubSlugFromRemoteUrl(row.full_name) === pr.repositoryFullName,
+      sameSlug(gitHubSlugFromRemoteUrl(row.remote_url)) ||
+      sameSlug(gitHubSlugFromRemoteUrl(row.full_name)),
     );
     if (existingRepo) {
       repositoryId = existingRepo.id;
@@ -328,7 +337,7 @@ export class Store {
       ).run(repositoryId, pr.repositoryFullName, 'remote:' + pr.repositoryFullName, null, now, now);
     }
     const id = repositoryId + ':' + pr.number;
-    this.db.prepare(
+    const insert = this.db.prepare(
       `INSERT INTO pull_requests
        (id, repository_id, number, title, state, author, source_branch, target_branch, url, created_at, updated_at, merged_at, closed_at, review_decision, failed_checks, pending_checks, last_sync_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -339,11 +348,38 @@ export class Store {
          merged_at = excluded.merged_at, closed_at = excluded.closed_at,
          review_decision = excluded.review_decision, failed_checks = excluded.failed_checks,
          pending_checks = excluded.pending_checks, last_sync_at = excluded.last_sync_at`,
-    ).run(
-      id, repositoryId, pr.number, pr.title, pr.state, pr.author, pr.sourceBranch,
-      pr.targetBranch, pr.url, utc(pr.createdAt), utc(pr.updatedAt), utc(pr.mergedAt), utc(pr.closedAt),
-      pr.reviewDecision, pr.failedChecks, pr.pendingChecks, nowUTC().toISOString(),
     );
+    const reconcile = (): void => {
+      insert.run(
+        id, repositoryId, pr.number, pr.title, pr.state, pr.author, pr.sourceBranch,
+        pr.targetBranch, pr.url, utc(pr.createdAt), utc(pr.updatedAt), utc(pr.mergedAt), utc(pr.closedAt),
+        pr.reviewDecision, pr.failedChecks, pr.pendingChecks, nowUTC().toISOString(),
+      );
+
+      // Older versions could store this PR under a synthetic `remote:` row.
+      // Move its reviews, checks and events to the local row instead of
+      // leaving two copies of the same PR with split dependencies.
+      const legacyCandidates = this.db.prepare(
+        `SELECT p.id, r.full_name, r.local_path, r.remote_url
+           FROM pull_requests p JOIN repositories r ON r.id = p.repository_id
+          WHERE p.number = ? AND p.repository_id <> ?`,
+      ).all(pr.number, repositoryId) as Array<{
+        id: string; full_name: string; local_path: string | null; remote_url: string | null;
+      }>;
+      const legacy = legacyCandidates.find((row) =>
+        row.local_path?.startsWith('remote:') ||
+        sameSlug(row.full_name) ||
+        sameSlug(gitHubSlugFromRemoteUrl(row.remote_url)) ||
+        sameSlug(gitHubSlugFromRemoteUrl(row.full_name)),
+      );
+      if (legacy && legacy.id !== id) {
+        this.db.prepare('UPDATE reviews SET pull_request_id = ? WHERE pull_request_id = ?').run(id, legacy.id);
+        this.db.prepare('UPDATE check_runs SET pull_request_id = ? WHERE pull_request_id = ?').run(id, legacy.id);
+        this.db.prepare('UPDATE activity_events SET pr_id = ? WHERE pr_id = ?').run(id, legacy.id);
+        this.db.prepare('DELETE FROM pull_requests WHERE id = ?').run(legacy.id);
+      }
+    };
+    this.db.transaction(reconcile)();
     pr.repositoryId = repositoryId;
     return id;
   }
@@ -353,6 +389,7 @@ export class Store {
       `INSERT INTO reviews (id, pull_request_id, author, state, submitted_at, url, body)
        VALUES (?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(id) DO UPDATE SET
+         pull_request_id = excluded.pull_request_id,
          author = excluded.author,
          state = excluded.state,
          submitted_at = excluded.submitted_at,
@@ -372,6 +409,7 @@ export class Store {
       `INSERT INTO check_runs (id, pull_request_id, name, status, conclusion, started_at, completed_at, url, commit_sha)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(id) DO UPDATE SET
+         pull_request_id = excluded.pull_request_id,
          name = excluded.name,
          status = excluded.status,
          conclusion = excluded.conclusion,
