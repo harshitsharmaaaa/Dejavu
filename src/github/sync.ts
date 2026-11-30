@@ -180,7 +180,10 @@ export async function syncGitHub(
     message: result.errors.length === 0 ? 'Synchronization complete' : `${result.errors.length} warning(s); previous data preserved`,
     // Cursor records the start of this run so the next freshness window has
     // no gap. It is never used to skip review/check enrichment.
-    cursor: nowIso,
+    // Only advance the freshness cursor when every phase succeeded. On a
+    // partial sync the previous cursor is preserved via Store's COALESCE, so
+    // incomplete work is never marked as already processed.
+    cursor: result.errors.length === 0 ? nowIso : null,
     itemCount: result.prsDiscovered,
   });
   return result;

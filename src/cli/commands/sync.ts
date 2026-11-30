@@ -1,5 +1,7 @@
 import { Command } from 'commander';
 import { withStore } from './storeHelper.js';
+import { withServices } from '../../services/context.js';
+import { buildSyncStatus, formatSyncStatus } from '../../services/syncStatus.js';
 import { detectEnvironment } from '../../core/env/detect.js';
 import { gitHubSlugFromRemoteUrl } from '../../core/repositories/remote.js';
 import { loadConfig } from '../../core/config/config.js';
@@ -14,6 +16,7 @@ export interface SyncOptions {
   git?: boolean;
   ingest?: boolean;
   all?: boolean;
+  status?: boolean;
 }
 
 export function registerSyncCommand(program: Command): void {
@@ -24,7 +27,14 @@ export function registerSyncCommand(program: Command): void {
     .option('--git', 'Re-index local Git repositories for new branches and commits.')
     .option('--ingest', 'Ingest pending PowerShell terminal events from spool.')
     .option('--all', 'Run full synchronization across all sources (default).')
+    .option('--status', 'Show synchronization health without running a synchronization.')
     .action(async (options: SyncOptions) => {
+      if (options.status) {
+        await withServices(async (context) => {
+          console.log(formatSyncStatus(buildSyncStatus(context)));
+        });
+        return;
+      }
       const syncAll = options.all || (!options.github && !options.git && !options.ingest);
       const doIngest = syncAll || options.ingest;
       const doGit = syncAll || options.git;
