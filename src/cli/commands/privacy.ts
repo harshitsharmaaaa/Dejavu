@@ -1,6 +1,11 @@
 import { Command } from 'commander';
 import { withServices } from '../../services/context.js';
 import { buildPrivacyAudit, formatPrivacyAudit, listConfigSettings } from '../../services/privacy.js';
+import {
+  addExclusion, auditStoredRecords, buildPrivacyPreview, forgetProject, formatPrivacyFindings,
+  formatPrivacyPreview, isExcludedPath, isOptedOut, removeExclusion, setProjectOptOut,
+} from '../../services/privacyControl.js';
+import { resolveProject } from '../../services/projects.js';
 import { loadConfig, saveConfig, setConfigValue, CONFIG_ALLOW_LIST } from '../../core/config/config.js';
 import { getConfigPath } from '../../core/paths/paths.js';
 
@@ -54,13 +59,107 @@ export function registerPrivacyCommands(program: Command): void {
       });
     });
 
-  program
+  const privacy = program
     .command('privacy')
-    .description('Show a privacy audit of collected data, storage and integrations.')
+    .description('Show a privacy audit, preview collection, or manage exclusions.')
     .option('--audit', 'Alias for the full audit (default).')
     .action(async () => {
       await withServices(async (context) => {
         console.log(formatPrivacyAudit(buildPrivacyAudit(context)));
+        console.log('\n' + formatPrivacyFindings(auditStoredRecords(context)));
+      });
+    });
+
+  privacy
+    .command('preview')
+    .description('Show exactly what DEJAVU is configured to collect and persist on this machine.')
+    .action(async () => {
+      await withServices(async (context) => {
+        console.log(formatPrivacyPreview(buildPrivacyPreview(context)));
+      });
+    });
+
+  privacy
+    .command('audit')
+    .description('Read-only audit of stored records for suspected secrets. Never prints secret values.')
+    .action(async () => {
+      await withServices(async (context) => {
+        console.log(formatPrivacyAudit(buildPrivacyAudit(context)));
+        console.log('\n' + formatPrivacyFindings(auditStoredRecords(context)));
+      });
+    });
+
+  const exclude = privacy.command('exclude').description('Manage directory, project and command-pattern exclusions.');
+
+  exclude
+    .command('list')
+    .description('List configured exclusions and explain pattern interpretation.')
+    .action(async () => {
+      const config = loadConfig();
+      console.log('EXCLUSIONS');
+      for (const item of config.exclusions) console.log('  ' + item);
+      console.log('Patterns are case-insensitive Windows directory names or forward/backslash-normalized path prefixes.');
+      console.log('Exclusions are applied before persistence; existing records are not deleted.');
+    });
+
+  exclude
+    .command('add')
+    .description('Add an exclusion pattern used before persistence.')
+    .argument('<pattern>', 'Directory name (for example secrets) or a specific path prefix.')
+    .action(async (pattern: string) => {
+      const result = addExclusion(pattern);
+      console.log(result.message);
+      if (!result.ok) console.log('Avoid broad patterns such as *, drive roots or relative path components.');
+    });
+
+  exclude
+    .command('remove')
+    .description('Remove an exclusion pattern.')
+    .argument('<pattern>', 'Previously configured exclusion pattern.')
+    .action(async (pattern: string) => {
+      console.log(removeExclusion(pattern).message);
+    });
+
+  privacy
+    .command('opt-out')
+    .description('Exclude a project from all future collection and intelligence.')
+    .argument('<project>', 'Project name or path fragment.')
+    .option('--remove', 'Remove the opt-out instead of adding it.')
+    .action(async (name: string, options: { remove?: boolean }) => {
+      await withServices(async (context) => {
+        const resolution = resolveProject(context, name);
+        if (!resolution.selected) {
+          console.log(resolution.reason);
+          for (const match of resolution.matches) console.log(`  ${match.name}\t${match.path}`);
+          return;
+        }
+        const result = setProjectOptOut(context.store, resolution.selected.path, !options.remove);
+        console.log(result.message);
+        console.log(`Excluded by path rules: ${isExcludedPath(resolution.selected.path)} · opted out: ${isOptedOut(context.store, resolution.selected.path)}`);
+        console.log('Existing historical records are preserved; use `privacy forget` for explicit deletion.');
+      });
+    });
+
+  privacy
+    .command('forget')
+    .description('Explicitly delete a project\'s collected records after a preview.')
+    .argument('<project>', 'Project name or path fragment.')
+    .option('--dry-run', 'Show what would be removed without deleting anything.')
+    .option('--yes', 'Confirm the deletion.')
+    .action(async (name: string, options: { dryRun?: boolean; yes?: boolean }) => {
+      await withServices(async (context) => {
+        const resolution = resolveProject(context, name);
+        if (!resolution.selected) {
+          console.log(resolution.reason);
+          for (const match of resolution.matches) console.log(`  ${match.name}\t${match.path}`);
+          return;
+        }
+        const confirmed = options.yes === true && options.dryRun !== true;
+        const result = forgetProject(context, resolution.selected, confirmed);
+        console.log(result.applied ? 'PROJECT RECORDS DELETED' : 'PRIVACY DELETION PREVIEW — nothing will be deleted.');
+        for (const [table, total] of Object.entries(result.preview)) console.log(`  ${table}: ${total}`);
+        if (!result.applied) console.log('Pass --yes to confirm. Repository identities and synchronized PR metadata are preserved.');
+        for (const item of result.preserved) console.log(`  Preserved: ${item}`);
       });
     });
 }

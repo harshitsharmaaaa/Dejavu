@@ -14,6 +14,7 @@ import { GitIntelClient, type RepositoryProbe } from '../git/intel.js';
 import { generateId } from '../core/ids/ids.js';
 import { redactSecrets } from '../core/secrets/redaction.js';
 import { SCHEMA_VERSION } from '../core/version.js';
+import { isSuppressed } from './privacyControl.js';
 
 /** Qualitative confidence. Never a manufactured numeric certainty. */
 export type ConfidenceLevel = 'high' | 'medium' | 'low' | 'unknown';
@@ -164,6 +165,9 @@ export async function buildHandoff(context: ServiceContext, query: string | unde
   if (!resolution.selected) return emptyHandoff(context, resolution.reason, resolution.matches);
 
   const project = resolution.selected;
+  if (isSuppressed(context.store, project.path)) {
+    return emptyHandoff(context, 'Project is excluded or opted out of tracking; no handoff was generated.', resolution.matches);
+  }
   const data = buildProjectContext(context, project);
   const repo = context.store.findRepositoryForPath(project.path);
   const evidence: HandoffEvidence[] = [];

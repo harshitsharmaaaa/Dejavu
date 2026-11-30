@@ -3,6 +3,7 @@ import { createHash } from 'crypto';
 import { Store } from '../core/db/store.js';
 import { redactSecrets } from '../core/secrets/redaction.js';
 import { getShellPaths } from '../shell/powershell.js';
+import { isSuppressed } from '../services/privacyControl.js';
 
 export interface IngestResult {
   filePath: string;
@@ -132,6 +133,8 @@ export class JsonlEventIngestion {
           }
 
           case 'command': {
+            // Apply exclusions and per-project opt-out before any persistence.
+            if (isSuppressed(store, record.cwd)) break;
             if (record.command) {
               const redacted = redactSecrets(record.command);
               const cmdId = 'cmd:' + session + ':' + at + ':' + hashString(record.command);
