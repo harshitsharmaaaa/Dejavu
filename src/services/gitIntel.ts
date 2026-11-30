@@ -138,6 +138,9 @@ export async function analyzeBranches(
       const unmergedBase = await findMergeBase(intel, list, current);
       const unmerged = unmergedBase ? await intel.unmergedBranches(repoPath, unmergedBase).catch(() => []) : [];
       const unmergedSet = new Set(unmerged);
+      const tracking = new Map(
+        (await intel.listBranchTracking(repoPath).catch(() => [])).map((item) => [item.name, item]),
+      );
       for (const branch of list) {
         const pr = context.db.prepare(
           `SELECT number, state FROM pull_requests
@@ -147,8 +150,12 @@ export async function analyzeBranches(
         const commitDate = branch.lastCommitAt ? new Date(branch.lastCommitAt).getTime() : NaN;
         const ageDays = Number.isFinite(commitDate) ? (now.getTime() - commitDate) / 86_400_000 : null;
         const isStale = ageDays !== null && ageDays > staleDays;
+        const upstreamState = tracking.get(branch.name);
         branches.push({
           ...branch,
+          upstream: upstreamState?.upstream ?? branch.upstream,
+          ahead: upstreamState?.ahead ?? branch.ahead,
+          behind: upstreamState?.behind ?? branch.behind,
           isCurrent: branch.name === current,
           repository: String(repo.full_name),
           stale: isStale,

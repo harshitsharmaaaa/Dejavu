@@ -193,6 +193,7 @@ export async function buildHandoff(context: ServiceContext, query: string | unde
   }
 
   // --- Working state --------------------------------------------------------
+  const worktreeCount = repo ? context.store.countWorktrees(repo.id) : null;
   const historicalStatus = repo
     ? (context.db.prepare(
         'SELECT * FROM git_status_observations WHERE repository_id = ? ORDER BY observed_at DESC LIMIT 1',
@@ -340,7 +341,7 @@ export async function buildHandoff(context: ServiceContext, query: string | unde
       branch: safe(branch), headSha, lastObservedCommit: data.git.head,
       dirty, staged, unstaged, untracked, upstream: safe(upstream), ahead, behind,
       detached: probe ? probe.detached : null,
-      worktreeCount: null,
+      worktreeCount,
       source: probe ? 'fresh-read-only-git' : 'indexed-git-observation',
     },
     recentActivity: {
@@ -363,7 +364,9 @@ export async function buildHandoff(context: ServiceContext, query: string | unde
       github: githubAvailability === 'available' ? `Last synced ${lastSyncAt} (${githubFreshness.label})` : 'Unavailable — no verified synchronization data',
       sessions: sessionAvailability === 'available' ? 'Available' : 'Unavailable — no observed sessions',
       previousHandoff: previous ? 'Available (historical)' : 'Unavailable',
-      worktrees: 'Unavailable in this build; use `dejavu worktrees`',
+      worktrees: worktreeCount === null
+        ? 'Unavailable — no repository identity matched'
+        : `${worktreeCount} available worktree record(s) (run \`dejavu worktrees\` to refresh)`,
     },
     notes,
   };

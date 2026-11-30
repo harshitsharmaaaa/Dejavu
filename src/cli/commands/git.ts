@@ -96,9 +96,10 @@ export function registerGitCommand(program: Command): void {
     .option('--all', 'Include all branches (default).')
     .option('--stale', 'Only branches beyond the inactivity threshold.')
     .option('--unmerged', 'Only branches with unmerged work.')
-    .action(async (options: { all?: boolean; stale?: boolean; unmerged?: boolean }) => {
+    .option('--diverged', 'Only branches with both upstream-ahead and upstream-behind commits.')
+    .action(async (options: { all?: boolean; stale?: boolean; unmerged?: boolean; diverged?: boolean }) => {
       await withServices(async (context) => {
-        if (!options.stale && !options.unmerged) {
+        if (!options.stale && !options.unmerged && !options.diverged) {
           const branches = context.store.listBranches();
           if (branches.length === 0) {
             console.log('No branches discovered. Run `dejavu init` first.');
@@ -114,19 +115,21 @@ export function registerGitCommand(program: Command): void {
         const filtered = report.branches.filter((branch) => {
           if (options.stale && !branch.stale) return false;
           if (options.unmerged && !branch.unmerged) return false;
+          if (options.diverged && !(branch.ahead > 0 && branch.behind > 0)) return false;
           return true;
         });
         if (filtered.length === 0) {
           console.log('No branches matched. Note: stale does not mean safe to delete.');
           return;
         }
-        console.log(`BRANCH\tREPOSITORY\tLAST COMMIT\tSTALE\tUNMERGED\tPR\tUPSTREAM`);
+        console.log(`BRANCH\tREPOSITORY\tLAST COMMIT\tSTALE\tUNMERGED\tPR\tUPSTREAM\tAHEAD/BEHIND`);
         for (const branch of filtered.slice(0, 200)) {
           console.log([
             branch.name, branch.repository, branch.lastCommitAt || 'unknown',
             branch.stale ? 'yes (' + branch.staleReason + ')' : 'no', branch.unmerged ? 'yes' : 'no',
             branch.prNumber ? '#' + branch.prNumber + ' ' + (branch.prState || '') : '-',
             branch.upstream || '-',
+            branch.ahead + '/' + branch.behind,
           ].join('\t'));
         }
         console.log('\n' + report.notes.join('\n'));
