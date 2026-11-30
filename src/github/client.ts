@@ -7,7 +7,7 @@ const execFileAsync = promisify(execFile);
 
 // Bounded output and duration for hosted-machine safety. GitHub search
 // responses for large accounts can exceed Node's 1 MB default buffer.
-const GH_OPTIONS = { maxBuffer: 32 * 1024 * 1024, timeout: 30_000 } as const;
+const GH_OPTIONS = { maxBuffer: 32 * 1024 * 1024, timeout: 30_000, windowsHide: true } as const;
 const ghExec = (args: string[]): Promise<{ stdout: string; stderr: string }> =>
   execFileAsync('gh', args, GH_OPTIONS) as Promise<{ stdout: string; stderr: string }>;
 
