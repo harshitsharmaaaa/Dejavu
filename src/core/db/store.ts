@@ -16,6 +16,9 @@ export const PURGE_TABLES = [
   'commits',
   'branch_observations',
   'git_status_observations',
+  'handoffs',
+  'project_states',
+  'worktrees',
   'pull_requests',
   'ingestion_checkpoints',
   'sync_checkpoints',
@@ -503,7 +506,7 @@ export class Store {
     ).run(key, value);
   }
 
-  count(table: 'projects' | 'repositories' | 'commits' | 'branch_observations' | 'pull_requests' | 'activity_events' | 'terminal_commands' | 'sessions' | 'file_events' | 'reviews' | 'check_runs'): number {
+  count(table: 'projects' | 'repositories' | 'commits' | 'branch_observations' | 'pull_requests' | 'activity_events' | 'terminal_commands' | 'sessions' | 'file_events' | 'reviews' | 'check_runs' | 'handoffs' | 'project_states' | 'worktrees'): number {
     const row = this.db.prepare('SELECT COUNT(*) AS count FROM ' + table).get() as { count: number };
     return row.count;
   }
@@ -702,6 +705,48 @@ export class Store {
           OR LOWER(COALESCE(pr_id, '')) LIKE ?
        ORDER BY occurred_at DESC LIMIT 200`,
     ).all(pattern, pattern, pattern, pattern) as Array<Record<string, unknown>>;
+  }
+
+  // ---- v0.4 handoff persistence -------------------------------------------
+
+  insertHandoff(input: {
+    id: string;
+    projectId: string | null;
+    repositoryId: string | null;
+    branch: string | null;
+    headSha: string | null;
+    observedAt: string | null;
+    createdAt: string;
+    snapshotJson: string;
+    evidenceJson: string;
+    confidence: string;
+    freshness: string;
+    schemaVersion: number;
+  }): void {
+    this.db.prepare(
+      `INSERT INTO handoffs
+        (id, project_id, repository_id, branch, head_sha, observed_at, created_at,
+         snapshot_json, evidence_json, confidence, freshness, schema_version)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      input.id, input.projectId, input.repositoryId, input.branch, input.headSha,
+      utc(input.observedAt), utc(input.createdAt), input.snapshotJson, input.evidenceJson,
+      input.confidence, input.freshness, input.schemaVersion,
+    );
+  }
+
+  getHandoff(id: string): Record<string, unknown> | null {
+    return (this.db.prepare('SELECT * FROM handoffs WHERE id = ?').get(id) as Record<string, unknown>) ?? null;
+  }
+
+  getLatestHandoff(projectId?: string): Record<string, unknown> | null {
+    return projectId
+      ? (this.db.prepare('SELECT * FROM handoffs WHERE project_id = ? ORDER BY created_at DESC, id DESC LIMIT 1').get(projectId) as Record<string, unknown>) ?? null
+      : (this.db.prepare('SELECT * FROM handoffs ORDER BY created_at DESC, id DESC LIMIT 1').get() as Record<string, unknown>) ?? null;
+  }
+
+  listHandoffs(limit = 50): Array<Record<string, unknown>> {
+    return this.db.prepare('SELECT * FROM handoffs ORDER BY created_at DESC LIMIT ?').all(Math.max(1, Math.min(500, limit))) as Array<Record<string, unknown>>;
   }
 
   purge(olderThanISO: string | null): void {

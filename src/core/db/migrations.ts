@@ -230,10 +230,68 @@ CREATE INDEX IF NOT EXISTS idx_prs_state ON pull_requests (state);
 CREATE INDEX IF NOT EXISTS idx_file_events_time ON file_events (occurred_at);
 `;
 
+const MIGRATIONS_004 = `
+-- v0.4 additive schema. No existing table, index or row is dropped.
+-- Snapshots store structured references and handoff-specific observations only;
+-- they never copy terminal output, source contents or credentials.
+CREATE TABLE IF NOT EXISTS handoffs (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NULL,
+  repository_id TEXT NULL,
+  branch TEXT NULL,
+  head_sha TEXT NULL,
+  observed_at TEXT NULL,
+  created_at TEXT NOT NULL,
+  snapshot_json TEXT NOT NULL,
+  evidence_json TEXT NOT NULL,
+  confidence TEXT NOT NULL DEFAULT 'unknown',
+  freshness TEXT NOT NULL DEFAULT 'unknown',
+  schema_version INTEGER NOT NULL DEFAULT 1,
+  FOREIGN KEY (project_id) REFERENCES projects (id) ON DELETE SET NULL,
+  FOREIGN KEY (repository_id) REFERENCES repositories (id) ON DELETE SET NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_handoffs_project_time ON handoffs (project_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_handoffs_created ON handoffs (created_at);
+
+CREATE TABLE IF NOT EXISTS project_states (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  state TEXT NOT NULL,
+  reason TEXT NOT NULL,
+  evidence_json TEXT NOT NULL,
+  confidence TEXT NOT NULL,
+  freshness TEXT NOT NULL,
+  missing_sources_json TEXT NOT NULL,
+  observed_at TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  FOREIGN KEY (project_id) REFERENCES projects (id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_project_states_project_time ON project_states (project_id, created_at);
+
+CREATE TABLE IF NOT EXISTS worktrees (
+  id TEXT PRIMARY KEY,
+  repository_id TEXT NOT NULL,
+  path TEXT NOT NULL,
+  branch TEXT NULL,
+  head_sha TEXT NULL,
+  is_main INTEGER NOT NULL DEFAULT 0,
+  is_detached INTEGER NOT NULL DEFAULT 0,
+  available INTEGER NOT NULL DEFAULT 1,
+  last_observed_at TEXT NOT NULL,
+  FOREIGN KEY (repository_id) REFERENCES repositories (id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_worktrees_repo ON worktrees (repository_id);
+CREATE INDEX IF NOT EXISTS idx_worktrees_path ON worktrees (path);
+`;
+
 const EMBEDDED_MIGRATIONS: Record<string, string> = {
   '001_initial': MIGRATIONS_001,
   '002_extensions': MIGRATIONS_002,
   '003_intelligence': MIGRATIONS_003,
+  '004_context_intelligence': MIGRATIONS_004,
 };
 
 /**

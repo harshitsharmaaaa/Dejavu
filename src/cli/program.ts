@@ -7,6 +7,7 @@ import { registerBriefingCommand } from './commands/briefing.js';
 import { registerSessionsCommand } from './commands/sessions.js';
 import { registerContributionsCommand } from './commands/contributions.js';
 import { registerRecallCommand, registerResumeCommand } from './commands/recall.js';
+import { registerHandoffCommand } from './commands/handoff.js';
 import { registerStatusCommand } from './commands/status.js';
 import { registerDoctorCommand } from './commands/doctor.js';
 import { registerProjectsCommand } from './commands/projects.js';
@@ -36,6 +37,7 @@ export function buildProgram(): Command {
   registerContributionsCommand(program);
   registerRecallCommand(program);
   registerResumeCommand(program);
+  registerHandoffCommand(program);
   registerStatusCommand(program);
   registerDoctorCommand(program);
   registerProjectsCommand(program);
