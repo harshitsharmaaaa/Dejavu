@@ -67,6 +67,9 @@ export function registerSyncCommand(program: Command): void {
                 const repoId = repo
                   ? repo.id
                   : store.upsertRepository(proj.path, slug || remoteUrl || 'local/' + proj.name, remoteUrl);
+                if (repo && remoteUrl) {
+                  store.updateRepositoryIdentity(proj.path, slug || remoteUrl, remoteUrl);
+                }
 
                 for (const b of branches) {
                   store.upsertBranchObservation(repoId, b.name, now);
