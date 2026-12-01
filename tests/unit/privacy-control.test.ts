@@ -54,6 +54,19 @@ describe('v0.4 privacy control center', () => {
     expect(removeExclusion('missing-pattern', path).ok).toBe(false);
   });
 
+  it('retries spool scrubbing when an exclusion is already configured', () => {
+    const spool = getShellPaths().logPath;
+    mkdirSync(join(h.dir, 'dejavu', 'shell'), { recursive: true });
+    const excludedLine = JSON.stringify({
+      kind: 'command', at: NOW.toISOString(), session: 'retry-scrub', command: 'secret activity', cwd: 'C:/dev/excluded',
+    });
+
+    addExclusion('excluded', h.store);
+    writeFileSync(spool, `${excludedLine}\n`, 'utf-8');
+    expect(addExclusion('EXCLUDED', h.store).ok).toBe(true);
+    expect(readFileSync(spool, 'utf-8')).toBe('');
+  });
+
   it('matches excluded paths case-insensitively by segment and path prefix', () => {
     expect(isExcludedPath('C:\\Dev\\Node_Modules\\pkg', ['node_modules'])).toBe(true);
     expect(isExcludedPath('c:/dev/SECRETS/file.txt', ['c:\\dev\\secrets'])).toBe(true);
