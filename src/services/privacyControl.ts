@@ -17,6 +17,21 @@ import { getConfigPath } from '../core/paths/paths.js';
 import type { ProjectMatch } from './projects.js';
 
 const OPT_OUT_KEY = 'privacy.opted_out_projects';
+const spoolLockWait = new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT));
+
+function acquireSpoolLock(lockPath: string): number {
+  const deadline = Date.now() + 30_000;
+  while (true) {
+    try {
+      return openSync(lockPath, 'wx', 0o600);
+    } catch (error) {
+      const code = error instanceof Error && 'code' in error ? error.code : undefined;
+      if (code !== 'EEXIST') throw error;
+      if (Date.now() >= deadline) throw new Error('Timed out waiting for PowerShell spool writers.');
+      Atomics.wait(spoolLockWait, 0, 0, 10);
+    }
+  }
+}
 
 export function normalizeExclusionPattern(pattern: string): string | null {
   const trimmed = pattern.trim();
@@ -123,7 +138,10 @@ export function isSuppressed(store: Store, path: string | null | undefined, excl
 export function scrubSpoolForConfig(config: AppConfig, store: Store): number {
   const spool = getShellPaths().logPath;
   if (!existsSync(spool)) return 0;
+  const lockPath = `${spool}.lock`;
   const temp = `${spool}.${randomUUID()}.tmp`;
+  let lockFd: number | null = null;
+  let lockCreated = false;
   let inputFd: number | null = null;
   let outputFd: number | null = null;
   let tempCreated = false;
@@ -180,6 +198,9 @@ export function scrubSpoolForConfig(config: AppConfig, store: Store): number {
   };
 
   try {
+    lockFd = acquireSpoolLock(lockPath);
+    lockCreated = true;
+    if (!existsSync(spool)) return 0;
     inputFd = openSync(spool, 'r');
     outputFd = openSync(temp, 'wx', 0o600);
     tempCreated = true;
@@ -210,6 +231,9 @@ export function scrubSpoolForConfig(config: AppConfig, store: Store): number {
     if (outputFd !== null) closeSync(outputFd);
     if (tempCreated) unlinkSync(temp);
     throw new Error(`Failed to scrub captured activity spool: ${String(error)}`);
+  } finally {
+    if (lockFd !== null) closeSync(lockFd);
+    if (lockCreated) unlinkSync(lockPath);
   }
 }
 
