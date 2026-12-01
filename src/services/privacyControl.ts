@@ -13,26 +13,11 @@ import { loadConfig, saveConfig, type AppConfig } from '../core/config/config.js
 import { containsSuspectedSecret, redactSecrets } from '../core/secrets/redaction.js';
 import { detectEnvironment, type DetectedEnvironment } from '../core/env/detect.js';
 import { getShellPaths, getShellStatus, type ShellStatus } from '../shell/powershell.js';
+import { withSpoolLockSync } from '../shell/spoolLock.js';
 import { getConfigPath } from '../core/paths/paths.js';
 import type { ProjectMatch } from './projects.js';
 
 const OPT_OUT_KEY = 'privacy.opted_out_projects';
-const spoolLockWait = new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT));
-
-function acquireSpoolLock(lockPath: string): number {
-  const deadline = Date.now() + 30_000;
-  while (true) {
-    try {
-      return openSync(lockPath, 'wx', 0o600);
-    } catch (error) {
-      const code = error instanceof Error && 'code' in error ? error.code : undefined;
-      if (code !== 'EEXIST') throw error;
-      if (Date.now() >= deadline) throw new Error('Timed out waiting for PowerShell spool writers.');
-      Atomics.wait(spoolLockWait, 0, 0, 10);
-    }
-  }
-}
-
 export function normalizeExclusionPattern(pattern: string): string | null {
   const trimmed = pattern.trim();
   if (!trimmed || /[\r\n\0*?]/.test(trimmed)) return null;
@@ -47,6 +32,7 @@ export function addExclusion(pattern: string, store: Store, configPath?: string)
   const normalized = normalizeExclusionPattern(pattern);
   if (!normalized) return { ok: false, message: 'Invalid exclusion pattern. Use a directory name or a specific Windows path.', exclusions: config.exclusions };
   if (config.exclusions.some((item) => normalizeExclusionPattern(item) === normalized)) {
+    scrubSpoolForConfig(config, store);
     return { ok: true, message: `Exclusion already present: ${normalized}`, exclusions: config.exclusions };
   }
   config.exclusions.push(normalized);
@@ -138,103 +124,97 @@ export function isSuppressed(store: Store, path: string | null | undefined, excl
 export function scrubSpoolForConfig(config: AppConfig, store: Store): number {
   const spool = getShellPaths().logPath;
   if (!existsSync(spool)) return 0;
-  const lockPath = `${spool}.lock`;
-  const temp = `${spool}.${randomUUID()}.tmp`;
-  let lockFd: number | null = null;
-  let lockCreated = false;
-  let inputFd: number | null = null;
-  let outputFd: number | null = null;
-  let tempCreated = false;
-  let removed = 0;
-  let pending: string[] = [];
-  let pendingHasContent = false;
-  const decoder = new StringDecoder('utf8');
-  const chunk = Buffer.allocUnsafe(64 * 1024);
-
-  const writeKeptLine = (line: string): void => {
-    const bytes = Buffer.from(`${line}\n`, 'utf-8');
-    let offset = 0;
-    while (offset < bytes.length) {
-      offset += writeSync(outputFd!, bytes, offset, bytes.length - offset);
-    }
-  };
-
-  const processLine = (line: string): void => {
-    if (line.endsWith('\r')) line = line.slice(0, -1);
-    if (line.trim() === '') return;
-    let record: { kind?: string; cwd?: string };
-    try {
-      record = JSON.parse(line) as { kind?: string; cwd?: string };
-    } catch {
-      writeKeptLine(line);
-      return;
-    }
-    const suppressed = (record.kind === 'command' || record.kind === 'prompt_at')
-      && Boolean(record.cwd)
-      && (isExcludedPath(record.cwd!, config.exclusions) || isOptedOutByConfig(config, record.cwd!));
-    if (suppressed) removed++;
-    else writeKeptLine(line);
-  };
-
-  const appendLinePart = (part: string): void => {
-    if (pendingHasContent || part.trim() !== '') {
-      pending.push(part);
-      pendingHasContent = true;
-    }
-  };
-
-  const processText = (text: string): void => {
-    let start = 0;
-    let newline = text.indexOf('\n', start);
-    while (newline !== -1) {
-      appendLinePart(text.slice(start, newline));
-      if (pendingHasContent) processLine(pending.join(''));
-      pending = [];
-      pendingHasContent = false;
-      start = newline + 1;
-      newline = text.indexOf('\n', start);
-    }
-    appendLinePart(text.slice(start));
-  };
-
-  try {
-    lockFd = acquireSpoolLock(lockPath);
-    lockCreated = true;
+  return withSpoolLockSync(spool, () => {
     if (!existsSync(spool)) return 0;
-    inputFd = openSync(spool, 'r');
-    outputFd = openSync(temp, 'wx', 0o600);
-    tempCreated = true;
-    let bytesRead = readSync(inputFd, chunk, 0, chunk.length, null);
-    while (bytesRead > 0) {
-      processText(decoder.write(chunk.subarray(0, bytesRead)));
-      bytesRead = readSync(inputFd, chunk, 0, chunk.length, null);
+    const temp = `${spool}.${randomUUID()}.tmp`;
+    let inputFd: number | null = null;
+    let outputFd: number | null = null;
+    let tempCreated = false;
+    let removed = 0;
+    let pending: string[] = [];
+    let pendingHasContent = false;
+    const decoder = new StringDecoder('utf8');
+    const chunk = Buffer.allocUnsafe(64 * 1024);
+
+    const writeKeptLine = (line: string): void => {
+      const bytes = Buffer.from(`${line}\n`, 'utf-8');
+      let offset = 0;
+      while (offset < bytes.length) {
+        offset += writeSync(outputFd!, bytes, offset, bytes.length - offset);
+      }
+    };
+
+    const processLine = (line: string): void => {
+      if (line.endsWith('\r')) line = line.slice(0, -1);
+      if (line.trim() === '') return;
+      let record: { kind?: string; cwd?: string };
+      try {
+        record = JSON.parse(line) as { kind?: string; cwd?: string };
+      } catch {
+        writeKeptLine(line);
+        return;
+      }
+      const suppressed = (record.kind === 'command' || record.kind === 'prompt_at')
+        && Boolean(record.cwd)
+        && (isExcludedPath(record.cwd!, config.exclusions) || isOptedOutByConfig(config, record.cwd!));
+      if (suppressed) removed++;
+      else writeKeptLine(line);
+    };
+
+    const appendLinePart = (part: string): void => {
+      if (pendingHasContent || part.trim() !== '') {
+        pending.push(part);
+        pendingHasContent = true;
+      }
+    };
+
+    const processText = (text: string): void => {
+      let start = 0;
+      let newline = text.indexOf('\n', start);
+      while (newline !== -1) {
+        appendLinePart(text.slice(start, newline));
+        if (pendingHasContent) processLine(pending.join(''));
+        pending = [];
+        pendingHasContent = false;
+        start = newline + 1;
+        newline = text.indexOf('\n', start);
+      }
+      appendLinePart(text.slice(start));
+    };
+
+    try {
+      inputFd = openSync(spool, 'r');
+      outputFd = openSync(temp, 'wx', 0o600);
+      tempCreated = true;
+      let bytesRead = readSync(inputFd, chunk, 0, chunk.length, null);
+      while (bytesRead > 0) {
+        processText(decoder.write(chunk.subarray(0, bytesRead)));
+        bytesRead = readSync(inputFd, chunk, 0, chunk.length, null);
+      }
+      processText(decoder.end());
+      if (pendingHasContent) processLine(pending.join(''));
+      const inputToClose = inputFd;
+      inputFd = null;
+      closeSync(inputToClose);
+      const outputToClose = outputFd;
+      outputFd = null;
+      closeSync(outputToClose);
+      if (removed > 0) {
+        store.resetIngestionCheckpointsForFile(spool);
+        renameSync(temp, spool);
+        tempCreated = false;
+      } else {
+        unlinkSync(temp);
+        tempCreated = false;
+      }
+      return removed;
+    } catch (error) {
+      if (inputFd !== null) closeSync(inputFd);
+      if (outputFd !== null) closeSync(outputFd);
+      if (tempCreated) unlinkSync(temp);
+      throw new Error(`Failed to scrub captured activity spool: ${String(error)}`);
     }
-    processText(decoder.end());
-    if (pendingHasContent) processLine(pending.join(''));
-    const inputToClose = inputFd;
-    inputFd = null;
-    closeSync(inputToClose);
-    const outputToClose = outputFd;
-    outputFd = null;
-    closeSync(outputToClose);
-    if (removed > 0) {
-      store.resetIngestionCheckpointsForFile(spool);
-      renameSync(temp, spool);
-      tempCreated = false;
-    } else {
-      unlinkSync(temp);
-      tempCreated = false;
-    }
-    return removed;
-  } catch (error) {
-    if (inputFd !== null) closeSync(inputFd);
-    if (outputFd !== null) closeSync(outputFd);
-    if (tempCreated) unlinkSync(temp);
-    throw new Error(`Failed to scrub captured activity spool: ${String(error)}`);
-  } finally {
-    if (lockFd !== null) closeSync(lockFd);
-    if (lockCreated) unlinkSync(lockPath);
-  }
+  });
 }
 
 export function setProjectOptOut(

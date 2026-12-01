@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import Database from 'better-sqlite3';
+import { spawnSync } from 'child_process';
 import { writeFileSync, unlinkSync, existsSync, mkdirSync, rmSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
@@ -154,6 +155,22 @@ describe('JSONL Event Ingestion', () => {
     expect(res.commandsIngested).toBe(1);
     const cmds = store.listCommands('s5');
     expect(cmds.length).toBe(3);
+  });
+
+  it('recovers an abandoned spool lock before ingesting', () => {
+    const line = JSON.stringify({ kind: 'command', command: 'after stale lock', session: 'stale-lock' }) + '\n';
+    writeFileSync(logFile, line, 'utf-8');
+    const exited = spawnSync(process.execPath, ['-e', 'process.exit(0)']);
+    expect(exited.status).toBe(0);
+    if (!exited.pid) throw new Error('Failed to obtain the exited process id for the lock fixture.');
+    const lockPath = `${logFile}.lock`;
+    writeFileSync(lockPath, `${exited.pid}\n`, 'utf-8');
+
+    const result = new JsonlEventIngestion('stale_lock_source').ingest(store, logFile);
+
+    expect(result.commandsIngested).toBe(1);
+    expect(store.listCommands('stale-lock')).toHaveLength(1);
+    expect(existsSync(lockPath)).toBe(false);
   });
 
   it('correctly handles interleaved events from multiple concurrent PowerShell sessions', () => {

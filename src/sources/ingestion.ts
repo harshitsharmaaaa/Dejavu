@@ -3,6 +3,7 @@ import { createHash } from 'crypto';
 import { Store } from '../core/db/store.js';
 import { redactSecrets } from '../core/secrets/redaction.js';
 import { getShellPaths } from '../shell/powershell.js';
+import { withSpoolLockSync } from '../shell/spoolLock.js';
 import { isSuppressed } from '../services/privacyControl.js';
 
 export interface IngestResult {
@@ -45,10 +46,12 @@ export class JsonlEventIngestion {
       errors: 0,
     };
 
-    if (!existsSync(filePath)) {
-      return result;
-    }
+    if (!existsSync(filePath)) return result;
+    return withSpoolLockSync(filePath, () => this.ingestLocked(store, filePath, result));
+  }
 
+  private ingestLocked(store: Store, filePath: string, result: IngestResult): IngestResult {
+    if (!existsSync(filePath)) return result;
     const stats = statSync(filePath);
     const fileSize = stats.size;
     let checkpoint = store.getIngestionCheckpoint(this.checkpointSource);
