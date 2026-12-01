@@ -26,7 +26,9 @@ export function registerProjectsCommand(program: Command): void {
         }
         if (options.attention) {
           const priority: Record<LifecycleState, number> = { waiting: 0, active: 1, paused: 2, dormant: 3, unknown: 4 };
+          const selectedIds = new Set(rows.map((row) => row.id));
           const states = classifyAllProjects(context, { now: context.now })
+            .filter((report) => selectedIds.has(report.project.id))
             .sort((a, b) => priority[a.state] - priority[b.state] || b.classifiedAt.localeCompare(a.classifiedAt));
           console.log('PROJECT\tSTATE\tLAST ACTIVITY\tCONFIDENCE\tREASON');
           for (const item of states) {

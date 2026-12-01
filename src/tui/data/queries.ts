@@ -115,7 +115,7 @@ export function emptySnapshot(): DashboardSnapshot {
 }
 
 /** v0.4 context intelligence: bounded, service-backed, no new SQL in views. */
-function contextForSnapshot(store: Store, db: Db): ContextIntelligence {
+function contextForSnapshot(store: Store, db: Db, projects: ProjectRecord[]): ContextIntelligence {
   const now = new Date();
   const context = { store, db, dbPath: getDatabasePath(), now };
   const stored = getStoredHandoff(context);
@@ -128,7 +128,11 @@ function contextForSnapshot(store: Store, db: Db): ContextIntelligence {
     nextSteps: stored.snapshot.continuation.nextSteps.slice(0, 3),
   } : null;
   const lifecycle: ContextIntelligence['lifecycle'] = {};
-  for (const report of classifyAllProjects(context, { now }).slice(0, 25)) {
+  // Cover exactly the genuine projects shown in this snapshot: no independent
+  // cap and no fixture rows counted in the Projects subtitle.
+  const visibleIds = new Set(projects.filter((project) => !isFixturePath(project.path)).map((project) => project.id));
+  for (const report of classifyAllProjects(context, { now })) {
+    if (!visibleIds.has(report.project.id)) continue;
     lifecycle[report.project.id] = { state: report.state, reason: report.reason, confidence: report.confidence };
   }
   const worktreeCount = Number(
@@ -415,7 +419,7 @@ export function loadSnapshot(): DashboardSnapshot {
       tracking: { isEnabled: shellStatus.isEnabled, isPaused: shellStatus.isPaused },
       github: { lastSyncAt, hasData, isStale, syncedPrs, syncedReviews, syncedChecks },
       health,
-      context: contextForSnapshot(store, db),
+      context: contextForSnapshot(store, db, genuine),
     };
   } catch {
     const empty = emptySnapshot();

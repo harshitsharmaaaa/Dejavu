@@ -82,4 +82,9 @@ dejavu sync --status
 dejavu doctor --verbose
 ```
 
-`handoff` and `project --state` write local intelligence records; every other command in this section is read-only. `privacy forget` requires `--yes` after its preview.
+Command effects in this section:
+
+- **Write local intelligence records:** `handoff` (unless `--no-store`), `project --state`, and `worktrees` (persists read-only worktree observations).
+- **Change local configuration:** `privacy exclude add`, `privacy exclude remove`, and `privacy opt-out`.
+- **Read-only:** `projects --attention`, `branches --diverged`, `privacy preview`, `privacy audit`, `privacy exclude list`, `privacy forget --dry-run`, `sync --status`, and `doctor --verbose`.
+- **Destructive (explicit confirmation only):** `privacy forget <project> --yes`, after its `--dry-run` preview.

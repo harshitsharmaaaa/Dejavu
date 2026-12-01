@@ -71,6 +71,7 @@ export interface HandoffSnapshot {
     openPullRequests: Array<{
       number: number; title: string; state: string; reviewDecision: string | null;
       failedChecks: number; pendingChecks: number; url: string | null;
+      sourceBranch: string | null;
     }>;
     reviewsNeedingAttention: number;
     checksNeedingAttention: number;
@@ -233,9 +234,14 @@ export async function buildHandoff(context: ServiceContext, query: string | unde
   const unstaged = probe ? probe.status.unstaged : historicalStatus ? Number(historicalStatus.unstaged_count || 0) : null;
   const untracked = probe ? probe.status.untracked : historicalStatus ? Number(historicalStatus.untracked_count || 0) : null;
   const dirty = staged === null || unstaged === null || untracked === null ? null : staged + unstaged + untracked > 0;
-  const branch = probe?.branch ?? data.git.branch;
-  const headSha = probe?.head ?? data.git.head;
-  const upstream = probe?.status.upstream ?? (historicalStatus?.upstream ? String(historicalStatus.upstream) : null);
+  // A successful fresh probe is authoritative even when a field is null
+  // (for example detached HEAD or a removed upstream). Indexed values are used
+  // only when no fresh observation succeeded.
+  const branch = probe ? probe.branch : data.git.branch;
+  const headSha = probe ? probe.head : data.git.head;
+  const upstream = probe
+    ? probe.status.upstream
+    : historicalStatus?.upstream ? String(historicalStatus.upstream) : null;
   const ahead = probe ? probe.status.ahead : historicalStatus ? Number(historicalStatus.ahead || 0) : null;
   const behind = probe ? probe.status.behind : historicalStatus ? Number(historicalStatus.behind || 0) : null;
 
@@ -266,7 +272,7 @@ export async function buildHandoff(context: ServiceContext, query: string | unde
   const githubAvailability: SourceAvailability = repo && lastSyncAt ? 'available' : 'unavailable';
   const prRows = repo
     ? context.db.prepare(
-        `SELECT number, title, state, review_decision, failed_checks, pending_checks, url
+        `SELECT number, title, state, review_decision, failed_checks, pending_checks, url, source_branch
            FROM pull_requests WHERE repository_id = ? AND state = 'open'
           ORDER BY updated_at DESC LIMIT 50`,
       ).all(repo.id) as Array<Record<string, unknown>>
@@ -279,6 +285,7 @@ export async function buildHandoff(context: ServiceContext, query: string | unde
     failedChecks: Number(row.failed_checks || 0),
     pendingChecks: Number(row.pending_checks || 0),
     url: row.url ? String(row.url) : null,
+    sourceBranch: row.source_branch ? String(row.source_branch) : null,
   }));
   const reviewsNeedingAttention = openPullRequests.filter((pr) => pr.reviewDecision === 'CHANGES_REQUESTED').length;
   const checksNeedingAttention = openPullRequests.reduce((sum, pr) => sum + pr.failedChecks + pr.pendingChecks, 0);
@@ -295,21 +302,36 @@ export async function buildHandoff(context: ServiceContext, query: string | unde
 
   // --- Continuation context -------------------------------------------------
   const attention = buildAttention(context, { now });
+  const matchedRepository = data.identity.repository;
   const outstanding = attention.items
-    .filter((item) => item.projectName === project.name || item.repository === data.identity.repository ||
-      (item.repository && data.prs.some((pr) => pr.url && item.prNumber === pr.number)))
+    .filter((item) => {
+      if (item.projectName === project.name) return true;
+      // Never compare null repository names: an item without a repository is
+      // not evidence that it belongs to this project.
+      if (!item.repository || !matchedRepository) return false;
+      // PR numbers are scoped to a repository; a number-only match across
+      // repositories can import another project's failed checks.
+      return false;
+    })
     .slice(0, 30)
     .map((item: AttentionItem) => ({
       kind: item.kind, priority: item.priority, title: safe(item.title) || UNAVAILABLE,
       detail: safe(item.detail) || UNAVAILABLE, freshness: item.freshness,
     }));
   const openBranches = Array.from(new Set([
-    ...(branch ? [branch] : []),
-    ...openPullRequests.map((pr) => prRows.find((row) => Number(row.number) === pr.number)?.source_branch).filter((value): value is string => typeof value === 'string'),
-  ])).slice(0, 20);
+    ...(branch ? [safe(branch) || ''] : []),
+    ...openPullRequests.map((pr) => pr.sourceBranch ? (safe(pr.sourceBranch) || '') : ''),
+  ])).filter(Boolean).slice(0, 20);
+  const branchPullRequests = branch
+    ? openPullRequests.filter((pr) => pr.sourceBranch === branch)
+    : [];
   const nextSteps: string[] = [];
   if (dirty === true) nextSteps.push('Inspect the uncommitted working-tree changes at the last observation (no file contents were collected).');
-  if (branch && openPullRequests.length > 0) nextSteps.push(`Branch ${branch} has ${openPullRequests.length} associated open pull request(s); review their current state.`);
+  if (branch && branchPullRequests.length > 0) {
+    nextSteps.push(`Branch ${safe(branch) || UNAVAILABLE} has ${branchPullRequests.length} associated open pull request(s); review their current state.`);
+  } else if (openPullRequests.length > 0) {
+    nextSteps.push(`The matched repository ${safe(matchedRepository) || 'repository'} has ${openPullRequests.length} open pull request(s); review their current state.`);
+  }
   if (reviewsNeedingAttention > 0) nextSteps.push('Review feedback with requested changes is available on the associated pull request(s).');
   if (checksNeedingAttention > 0) nextSteps.push('The latest synchronization reports failing or pending checks on associated pull requests.');
   if (!upstream && branch) nextSteps.push('No upstream branch was observed; verify local tracking before pushing.');
@@ -361,7 +383,9 @@ export async function buildHandoff(context: ServiceContext, query: string | unde
     },
     continuation: {
       lastKnownState: safe(data.git.workingTreeStatus),
-      outstanding, openBranches, nextSteps,
+      outstanding,
+      openBranches,
+      nextSteps: nextSteps.map((step) => safe(step) || UNAVAILABLE),
     },
     dataQuality: {
       git: probe ? `Available (${gitFreshness.label})` : `Unavailable — ${gitError || UNAVAILABLE}`,
@@ -404,14 +428,26 @@ export interface StoredHandoff {
 function parseStored(row: Record<string, unknown> | null): StoredHandoff | null {
   if (!row) return null;
   try {
+    const snapshot = JSON.parse(String(row.snapshot_json)) as HandoffSnapshot;
+    const evidence = JSON.parse(String(row.evidence_json)) as HandoffEvidence[];
+    // Validate required structure before returning a stored record: callers
+    // such as the dashboard read `snapshot.project.name` directly.
+    if (!snapshot || typeof snapshot !== 'object'
+      || !snapshot.project || typeof snapshot.project.name !== 'string'
+      || !snapshot.workingState || typeof snapshot.workingState !== 'object'
+      || !snapshot.recentActivity || typeof snapshot.recentActivity.freshness !== 'string'
+      || !snapshot.github || typeof snapshot.github !== 'object'
+      || !snapshot.continuation || !Array.isArray(snapshot.continuation.nextSteps)
+      || !snapshot.dataQuality || typeof snapshot.dataQuality !== 'object'
+      || !Array.isArray(evidence)) return null;
     return {
       id: String(row.id),
       createdAt: String(row.created_at),
       observedAt: row.observed_at ? String(row.observed_at) : null,
       projectId: row.project_id ? String(row.project_id) : null,
       repositoryId: row.repository_id ? String(row.repository_id) : null,
-      snapshot: JSON.parse(String(row.snapshot_json)) as HandoffSnapshot,
-      evidence: JSON.parse(String(row.evidence_json)) as HandoffEvidence[],
+      snapshot,
+      evidence,
       confidence: String(row.confidence) as ConfidenceLevel,
       freshness: String(row.freshness) as Freshness,
       schemaVersion: Number(row.schema_version || 1),
@@ -514,6 +550,6 @@ export function formatHandoff(report: HandoffReport): string {
     lines.push(`    ${item.detail}`);
   }
   lines.push('');
-  lines.push('No command or Git operation is executed by this handoff.');
+  lines.push('A fresh handoff may perform read-only Git observations (status, HEAD, remote). Recommendations are never executed.');
   return lines.join('\n');
 }

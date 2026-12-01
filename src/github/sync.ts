@@ -177,7 +177,9 @@ export async function syncGitHub(
     lastAttemptAt: nowIso,
     lastSuccessAt: result.errors.length === 0 ? successAt : null,
     status: result.errors.length === 0 ? 'ok' : 'partial',
-    message: result.errors.length === 0 ? 'Synchronization complete' : `${result.errors.length} warning(s); previous data preserved`,
+    message: result.errors.length === 0
+      ? 'Synchronization complete'
+      : `${result.errors.length} warning(s); previous data preserved${result.errors.some(isRateLimitError) ? '; rate limit detected, retry was bounded' : ''}`,
     // Cursor records the start of this run so the next freshness window has
     // no gap. It is never used to skip review/check enrichment.
     // Only advance the freshness cursor when every phase succeeded. On a

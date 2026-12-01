@@ -115,12 +115,15 @@ export function classifyProject(
   ).get(project.id) as { occurred_at: string; type: string } | undefined;
   add('activity-events', lastEvent?.occurred_at, `Last activity event (${lastEvent?.type || 'unknown type'}).`);
 
+  // Literal, separator-bounded match: no LIKE wildcards and no sibling paths.
+  const projectPath = project.path.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
   const session = context.db.prepare(
     `SELECT s.started_at FROM sessions s
        JOIN terminal_commands c ON c.session_id = s.id
-      WHERE c.cwd = ? OR c.cwd LIKE ? || '%'
+      WHERE lower(replace(c.cwd, '\\', '/')) = ?
+          OR substr(lower(replace(c.cwd, '\\', '/')), 1, length(?) + 1) = ? || '/'
       ORDER BY s.started_at DESC LIMIT 1`,
-  ).get(project.path, project.path) as { started_at: string } | undefined;
+  ).get(projectPath, projectPath, projectPath) as { started_at: string } | undefined;
   add('session-history', session?.started_at, 'Last observed session with activity in the project directory.');
 
   const syncMeta = context.store.getSyncMetadata('github_last_sync');
