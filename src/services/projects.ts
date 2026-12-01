@@ -80,7 +80,10 @@ export interface ProjectContextData {
   recentActivity: Array<{ at: string; type: string; detail: string; association: string; confidence: number }>;
   sessions: Array<{ id: string; startedAt: string; endedAt: string | null; commands: number }>;
   commits: Array<{ hash: string; message: string; at: string }>;
-  prs: Array<{ number: number; title: string; state: string; branch: string | null; url: string | null }>;
+  prs: Array<{
+    number: number; title: string; state: string; branch: string | null; url: string | null;
+    createdAt: string | null; mergedAt: string | null; closedAt: string | null;
+  }>;
   fileActivity: { count: number; sample: string[]; coverageNote: string };
   lastObservedStatus: string;
   syncStatus: { lastSyncAt: string | null; freshness: string };
@@ -117,7 +120,8 @@ export function buildProjectContext(context: ServiceContext, project: ProjectMat
     : [];
 
   const prRows = db.prepare(
-    `SELECT p.number, p.title, p.state, p.source_branch, p.url, p.last_sync_at
+    `SELECT p.number, p.title, p.state, p.source_branch, p.url,
+            p.created_at, p.merged_at, p.closed_at, p.last_sync_at
        FROM pull_requests p LEFT JOIN repositories r ON r.id = p.repository_id
       WHERE r.local_path = ? OR p.source_branch = ?
       ORDER BY p.updated_at DESC LIMIT 30`,
@@ -126,6 +130,9 @@ export function buildProjectContext(context: ServiceContext, project: ProjectMat
     number: Number(row.number), title: String(row.title), state: String(row.state),
     branch: row.source_branch ? String(row.source_branch) : null,
     url: row.url ? String(row.url) : null,
+    createdAt: row.created_at ? String(row.created_at) : null,
+    mergedAt: row.merged_at ? String(row.merged_at) : null,
+    closedAt: row.closed_at ? String(row.closed_at) : null,
   }));
 
   const fileRows = store.listFileEvents(project.id, 100);
@@ -197,7 +204,9 @@ export function buildProjectHistory(context: ServiceContext, project: ProjectMat
     milestones.push({ at: commit.at, kind: 'commit', label: `Commit ${commit.hash.slice(0, 8)}`, detail: commit.message });
   }
   for (const pr of data.prs.slice(0, 5)) {
-    milestones.push({ at: availableOr(data.identity.lastObservedActivity, 'unknown time'), kind: 'pr', label: `PR #${pr.number}`, detail: `${pr.title} (${pr.state})` });
+    const milestoneAt = pr.state === 'merged' ? pr.mergedAt
+      : pr.state === 'closed' ? pr.closedAt : pr.createdAt;
+    milestones.push({ at: availableOr(milestoneAt, 'unknown time'), kind: 'pr', label: `PR #${pr.number}`, detail: `${pr.title} (${pr.state})` });
   }
   if (data.sessions.length > 0) {
     const last = data.sessions[0];
