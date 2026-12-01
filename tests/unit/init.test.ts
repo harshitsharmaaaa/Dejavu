@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import Database from 'better-sqlite3';
 import { existsSync, mkdirSync, rmSync, writeFileSync } from 'fs';
 import { join } from 'path';
@@ -46,22 +46,31 @@ describe('dejavu init onboarding and re-initialization', () => {
 
   it('runs non-interactive init cleanly and discovers projects', async () => {
     // Run init non-interactive with specific scan root and skipping external network/shell
-    await runInit({
-      nonInteractive: true,
-      scanRoot: [tempDir],
-      skipGithub: true,
-      skipShell: true,
-      skipHistory: true,
+    const output: string[] = [];
+    const log = vi.spyOn(console, 'log').mockImplementation((...args) => {
+      output.push(args.map(String).join(' '));
     });
+    let result: Awaited<ReturnType<typeof runInit>>;
+    try {
+      result = await runInit({
+        nonInteractive: true,
+        scanRoot: [tempDir],
+        skipGithub: true,
+        skipShell: true,
+        skipHistory: true,
+      });
 
-    // Re-run init to test idempotency
-    await runInit({
-      nonInteractive: true,
-      scanRoot: [tempDir],
-      skipGithub: true,
-      skipShell: true,
-      skipHistory: true,
-    });
+      // Re-run init to test idempotency
+      await runInit({
+        nonInteractive: true,
+        scanRoot: [tempDir],
+        skipGithub: true,
+        skipShell: true,
+        skipHistory: true,
+      });
+    } finally {
+      log.mockRestore();
+    }
 
     // The test database must be isolated from the user's persistent store.
     expect(getDatabasePath().startsWith(tempDir)).toBe(true);
@@ -72,5 +81,9 @@ describe('dejavu init onboarding and re-initialization', () => {
     } finally {
       db.close();
     }
+    expect(result!.gitRepositoriesWithErrors).toBe(1);
+    expect(output.join('\n')).toContain('Warning: could not read branches for repo1');
+    expect(output.join('\n')).toContain('Repositories indexed: 0');
+    expect(output.join('\n')).toContain('DEJAVU INITIALIZATION COMPLETE WITH WARNINGS');
   }, 20000);
 });

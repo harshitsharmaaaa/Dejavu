@@ -7,6 +7,7 @@ import { gitHubSlugFromRemoteUrl } from '../../core/repositories/remote.js';
 import { loadConfig } from '../../core/config/config.js';
 import { discoverGitRepos } from '../../core/discovery.js';
 import { GitCliClient } from '../../git/client.js';
+import { readGitRepositoryHistory } from '../../git/history.js';
 import { GhCliGitHubClient } from '../../github/client.js';
 import { syncGitHub } from '../../github/sync.js';
 import { JsonlEventIngestion } from '../../sources/ingestion.js';
@@ -43,6 +44,7 @@ export function registerSyncCommand(program: Command): void {
 
       console.log('Synchronizing DEJAVU intelligence...\n');
 
+      let gitRepositoriesWithErrors = 0;
       await withStore(async (store) => {
         // 1. Ingest PowerShell events
         if (doIngest) {
@@ -64,17 +66,20 @@ export function registerSyncCommand(program: Command): void {
             const git = new GitCliClient();
             let newCommits = 0;
             let newBranches = 0;
+            let repositoriesSynced = 0;
 
             const projects = store.listProjects();
             for (const proj of projects) {
               // Excluded and opted-out projects are never collected, including
               // Git reads in this synchronization path.
               if (isSuppressed(store, proj.path, config.exclusions)) continue;
+              let repositoryHadErrors = false;
               try {
-                const [branches, commits] = await Promise.all([
-                  git.getBranches(proj.path).catch(() => []),
-                  git.getCommits(proj.path, 30).catch(() => []),
-                ]);
+                const history = await readGitRepositoryHistory(git, proj.path, 30);
+                for (const failure of history.failures) {
+                  repositoryHadErrors = true;
+                  console.log(`    Warning: could not read ${failure.operation} for ${proj.name}: ${failure.message}`);
+                }
                 const now = new Date().toISOString();
                 const repo = store.findRepositoryForPath(proj.path);
                 const remoteUrl = await git.getRemoteUrl(proj.path).catch(() => null);
@@ -86,7 +91,7 @@ export function registerSyncCommand(program: Command): void {
                   store.updateRepositoryIdentity(proj.path, slug || remoteUrl, remoteUrl);
                 }
 
-                for (const b of branches) {
+                for (const b of history.branches) {
                   store.upsertBranchObservation(repoId, b.name, now);
                   if (!store.hasBranchObservedEvent(repoId, b.name)) {
                     store.insertEvent({
@@ -106,17 +111,24 @@ export function registerSyncCommand(program: Command): void {
                   }
                 }
 
-                for (const c of commits) {
+                for (const c of history.commits) {
                   store.upsertCommit(repoId, c.hash, c.message, c.author, c.authorAt, c.committedAt);
                   newCommits++;
                 }
-              } catch {
-                // Ignore errors for individual repos
+              } catch (error) {
+                repositoryHadErrors = true;
+                console.log(`    Warning: could not synchronize ${proj.name}: ${String(error)}`);
               }
+              if (repositoryHadErrors) gitRepositoriesWithErrors++;
+              else repositoriesSynced++;
             }
-            console.log(`    Projects synced:    ${projects.length}`);
+            console.log(`    Projects attempted:  ${projects.length}`);
+            console.log(`    Repositories synced: ${repositoriesSynced}`);
             console.log(`    Commits refreshed:  ${newCommits}`);
             console.log(`    New branches seen:  ${newBranches}`);
+            if (gitRepositoriesWithErrors > 0) {
+              console.log(`    Git repositories with errors: ${gitRepositoriesWithErrors}`);
+            }
           } else {
             console.log('    Git is not installed; skipping Git synchronization.');
           }
@@ -145,7 +157,12 @@ export function registerSyncCommand(program: Command): void {
           }
         }
 
-        console.log('\nSynchronization complete.');
       });
+      if (gitRepositoriesWithErrors > 0) {
+        console.log(`\nSynchronization completed with errors in ${gitRepositoriesWithErrors} Git repository(s).`);
+        process.exitCode = 1;
+      } else {
+        console.log('\nSynchronization complete.');
+      }
     });
 }

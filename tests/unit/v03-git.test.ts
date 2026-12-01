@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { parseStatusPorcelain, parseBranchRecord } from '../../src/git/intel.js';
 import { normalizeCheck, normalizeReview, isRateLimitError } from '../../src/github/normalize.js';
 import { GitCliClient } from '../../src/git/client.js';
+import { readGitRepositoryHistory } from '../../src/git/history.js';
 import { MockGitHubClient } from '../../src/github/mock.js';
 
 describe('v0.3 read-only Git and GitHub normalization', () => {
@@ -73,6 +74,17 @@ describe('v0.3 read-only Git and GitHub normalization', () => {
       expect(args).not.toContain('--delete');
     }
     expect(mutating.length).toBeGreaterThan(0);
+  });
+
+  it('keeps successful Git history results while reporting failed reads', async () => {
+    const history = await readGitRepositoryHistory({
+      getBranches: async () => [{ name: 'main', isRemote: false, commit: 'abc123' }],
+      getCommits: async () => { throw new Error('Git log failed'); },
+    }, 'C:/dev/example', 30);
+
+    expect(history.branches).toEqual([{ name: 'main', isRemote: false, commit: 'abc123' }]);
+    expect(history.commits).toEqual([]);
+    expect(history.failures).toEqual([{ operation: 'commits', message: 'Error: Git log failed' }]);
   });
 
   it('uses a mocked GitHub client with no credentials', async () => {
