@@ -10,6 +10,7 @@ import { gitHubSlugFromRemoteUrl } from '../../core/repositories/remote.js';
 import { discoverGitRepos } from '../../core/discovery.js';
 import { historyCommandId, PowerShellHistoryCollector } from '../../sources/history.js';
 import { GitCliClient } from '../../git/client.js';
+import { readGitRepositoryHistory } from '../../git/history.js';
 import { GhCliGitHubClient } from '../../github/client.js';
 import { syncGitHub } from '../../github/sync.js';
 import { enableShellIntegration, getShellStatus } from '../../shell/powershell.js';
@@ -36,7 +37,7 @@ async function promptUser(question: string, defaultAnswer = 'y'): Promise<string
   });
 }
 
-export async function runInit(options: InitOptions = {}): Promise<void> {
+export async function runInit(options: InitOptions = {}): Promise<{ gitRepositoriesWithErrors: number }> {
   const isInteractive = !options.nonInteractive && process.stdin.isTTY;
   const config = loadConfig();
 
@@ -155,9 +156,12 @@ export async function runInit(options: InitOptions = {}): Promise<void> {
   const git = new GitCliClient();
   let commitsIndexed = 0;
   let branchesIndexed = 0;
+  let repositoriesIndexed = 0;
+  let gitRepositoriesWithErrors = 0;
 
   if (env.gitAvailable) {
     for (const project of projects.values()) {
+      let repositoryHadErrors = false;
       try {
         const projectId = store.upsertProject(project.path, project.name, 'scan');
         const remoteUrl = await git.getRemoteUrl(project.path).catch(() => null);
@@ -165,13 +169,14 @@ export async function runInit(options: InitOptions = {}): Promise<void> {
         const currentBranch = await git.getCurrentBranch(project.path).catch(() => null);
         const repositoryId = store.upsertRepository(project.path, fullName, remoteUrl, currentBranch);
 
-        const [branches, commits] = await Promise.all([
-          git.getBranches(project.path).catch(() => []),
-          git.getCommits(project.path, 50).catch(() => []),
-        ]);
+        const history = await readGitRepositoryHistory(git, project.path, 50);
+        for (const failure of history.failures) {
+          repositoryHadErrors = true;
+          console.log(`  Warning: could not read ${failure.operation} for ${project.name}: ${failure.message}`);
+        }
 
         const now = new Date().toISOString();
-        for (const branch of branches) {
+        for (const branch of history.branches) {
           store.upsertBranchObservation(repositoryId, branch.name, now);
           if (!store.hasBranchObservedEvent(repositoryId, branch.name)) {
             store.insertEvent({
@@ -191,17 +196,23 @@ export async function runInit(options: InitOptions = {}): Promise<void> {
           branchesIndexed++;
         }
 
-        for (const commit of commits) {
+        for (const commit of history.commits) {
           store.upsertCommit(repositoryId, commit.hash, commit.message, commit.author, commit.authorAt, commit.committedAt);
           commitsIndexed++;
         }
       } catch (err) {
+        repositoryHadErrors = true;
         console.log(`  Warning: could not index ${project.name}: ${String(err)}`);
       }
+      if (repositoryHadErrors) gitRepositoriesWithErrors++;
+      else repositoriesIndexed++;
     }
-    console.log(`  Repositories indexed: ${projects.size}`);
+    console.log(`  Repositories indexed: ${repositoriesIndexed}`);
     console.log(`  Commits indexed:      ${commitsIndexed}`);
     console.log(`  Branches discovered:  ${branchesIndexed}`);
+    if (gitRepositoriesWithErrors > 0) {
+      console.log(`  Git repositories with errors: ${gitRepositoriesWithErrors}`);
+    }
   } else {
     console.log('  Git is not installed or not in PATH. Skipping Git indexing.');
   }
@@ -276,7 +287,9 @@ export async function runInit(options: InitOptions = {}): Promise<void> {
 
   // STEP 10 — Final initialization report
   console.log('\n======================================================');
-  console.log('DEJAVU INITIALIZATION COMPLETE');
+  console.log(gitRepositoriesWithErrors > 0
+    ? 'DEJAVU INITIALIZATION COMPLETE WITH WARNINGS'
+    : 'DEJAVU INITIALIZATION COMPLETE');
   console.log('======================================================');
   console.log('\nSYSTEM');
   console.log(`  Platform:                  ${env.os} (${env.osRelease})`);
@@ -285,7 +298,7 @@ export async function runInit(options: InitOptions = {}): Promise<void> {
 
   console.log('\nDEVELOPER HISTORY');
   console.log(`  Projects discovered:       ${store.count('projects')}`);
-  console.log(`  Git repositories:          ${store.count('repositories')}`);
+  console.log(`  Git repositories discovered: ${store.count('repositories')}`);
   console.log(`  Commits indexed:           ${store.count('commits')}`);
   console.log(`  Branches discovered:       ${store.count('branch_observations')}`);
   console.log(`  Terminal history entries:  ${store.count('terminal_commands')}`);
@@ -302,8 +315,12 @@ export async function runInit(options: InitOptions = {}): Promise<void> {
 
   console.log('\nDATABASE');
   console.log(`  Location:                  ${env.databasePath}`);
-  console.log('\nEverything is ready.');
-  console.log('Run `dejavu` to open your dashboard.\n');
+  if (gitRepositoriesWithErrors > 0) {
+    console.log(`\nGit history is incomplete for ${gitRepositoriesWithErrors} repository(s); review the warnings and rerun \`dejavu sync --git\`.\n`);
+  } else {
+    console.log('\nEverything is ready.');
+    console.log('Run `dejavu` to open your dashboard.\n');
+  }
 
   db.close();
 
@@ -313,6 +330,7 @@ export async function runInit(options: InitOptions = {}): Promise<void> {
       startDashboard();
     }
   }
+  return { gitRepositoriesWithErrors };
 }
 
 export function registerInitCommand(program: Command): void {
@@ -326,6 +344,7 @@ export function registerInitCommand(program: Command): void {
     .option('--skip-history', 'Skip importing historical PSReadLine command history.')
     .option('--enable-shell', 'Explicitly enable PowerShell continuous tracking.')
     .action(async (options: InitOptions) => {
-      await runInit(options);
+      const result = await runInit(options);
+      if (result.gitRepositoriesWithErrors > 0) process.exitCode = 1;
     });
 }
