@@ -340,8 +340,8 @@ export class GhCliGitHubClient implements GitHubClient {
           pr.reviewDecision = 'REVIEW_REQUIRED';
         }
       }
-    } catch {
-      // Do not fail PR retrieval if review/check enrichment fails
+    } catch (error) {
+      throw new GitHubError(`Failed to enrich PR #${pr.number} in ${repositoryFullName}: ${String(error)}`);
     }
   }
 

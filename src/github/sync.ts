@@ -75,7 +75,7 @@ export async function syncGitHub(
       continue;
     }
     try {
-      const persistedId = store.upsertPullRequest(pr);
+      const persistedId = store.upsertPullRequest(pr, { preserveEnrichment: true });
 
       try {
         const reviews: Review[] = await client.getReviews(pr.number, pr.repositoryFullName);
@@ -122,10 +122,8 @@ export async function syncGitHub(
             if (state === 'approved') hasApproval = true;
           }
           pr.reviewDecision = hasChanges ? 'CHANGES_REQUESTED' : hasApproval ? 'APPROVED' : null;
-          if (pr.reviewDecision) {
-            store.getDb().prepare('UPDATE pull_requests SET review_decision = ? WHERE id = ?').run(pr.reviewDecision, persistedId);
-          }
         }
+        store.getDb().prepare('UPDATE pull_requests SET review_decision = ? WHERE id = ?').run(pr.reviewDecision, persistedId);
       } catch (err) {
         result.partial = true;
         result.errors.push('Error fetching reviews for PR #' + pr.number + ': ' + String(err));
@@ -142,16 +140,9 @@ export async function syncGitHub(
           store.upsertCheckRun({ ...check, pullRequestId: persistedId });
           result.checksSynced++;
         }
-        // Only replace the counters when the lookup actually returned checks.
-        // An empty result also means "unavailable" for the gh-based client,
-        // and must not silently erase a failed-check signal from discovery.
-        if (checkRuns.length > 0) {
-          store.getDb().prepare('UPDATE pull_requests SET failed_checks = ?, pending_checks = ? WHERE id = ?').run(failed, pending, persistedId);
-          pr.failedChecks = failed;
-          pr.pendingChecks = pending;
-        } else if (pr.failedChecks > 0 || pr.pendingChecks > 0) {
-          result.errors.push('Check runs for PR #' + pr.number + ' were unavailable; existing check counts were preserved.');
-        }
+        store.getDb().prepare('UPDATE pull_requests SET failed_checks = ?, pending_checks = ? WHERE id = ?').run(failed, pending, persistedId);
+        pr.failedChecks = failed;
+        pr.pendingChecks = pending;
 
         if (failed > 0 && pr.updatedAt) {
           store.insertEvent({
