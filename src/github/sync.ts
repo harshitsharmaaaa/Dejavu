@@ -1,6 +1,7 @@
 import { Store } from '../core/db/store.js';
 import { GitHubClient, PullRequest, Review, CheckRun } from './types.js';
 import { isRateLimitError, normalizeCheck, normalizeReview } from './normalize.js';
+import { isSuppressed } from '../services/privacyControl.js';
 
 export interface GitHubSyncResult {
   prsDiscovered: number;
@@ -61,6 +62,18 @@ export async function syncGitHub(
 
   for (const pr of prs) {
     result.prsDiscovered++;
+    let localRepositoryPaths: string[];
+    try {
+      localRepositoryPaths = store.findLocalRepositoryPathsForPullRequest(pr);
+    } catch (err) {
+      result.partial = true;
+      result.errors.push('Error checking privacy settings for PR #' + pr.number + ': ' + String(err));
+      continue;
+    }
+    if (localRepositoryPaths.some((path) => isSuppressed(store, path))) {
+      result.skipped++;
+      continue;
+    }
     try {
       const persistedId = store.upsertPullRequest(pr);
 
