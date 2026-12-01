@@ -8,7 +8,8 @@ const execFileAsync = promisify(execFile);
 // Bounded output and duration for hosted-machine safety. GitHub search
 // responses for large accounts can exceed Node's 1 MB default buffer.
 const GH_OPTIONS = { maxBuffer: 32 * 1024 * 1024, timeout: 30_000, windowsHide: true } as const;
-const ghExec = (args: string[]): Promise<{ stdout: string; stderr: string }> =>
+type GhExec = (args: string[]) => Promise<{ stdout: string; stderr: string }>;
+const ghExec: GhExec = (args) =>
   execFileAsync('gh', args, GH_OPTIONS) as Promise<{ stdout: string; stderr: string }>;
 
 interface GhPrRecord {
@@ -80,6 +81,8 @@ async function retryWithBackoff<T>(fn: () => Promise<T>, maxRetries = 2, baseDel
 }
 
 export class GhCliGitHubClient implements GitHubClient {
+  constructor(private readonly runGh: GhExec = ghExec) {}
+
   async listPRs(options: ListPRsOptions): Promise<PullRequest[]> {
     const state = options.state || 'open';
     const limit = options.limit || 50;
@@ -93,7 +96,7 @@ export class GhCliGitHubClient implements GitHubClient {
     ];
     try {
       const { stdout } = await retryWithBackoff(async () =>
-        (await ghExec(args)) as { stdout: string; stderr: string },
+        (await this.runGh(args)) as { stdout: string; stderr: string },
       );
       const records = JSON.parse(stdout) as GhPrRecord[];
       const prs = records.map((record) => this.fromGhPrRecord(record, options.repositoryFullName as string));
@@ -119,7 +122,7 @@ export class GhCliGitHubClient implements GitHubClient {
       let items: GhSearchIssue[];
       try {
         const { stdout } = await retryWithBackoff(async () =>
-          (await ghExec(['api', endpoint])) as { stdout: string; stderr: string },
+          (await this.runGh(['api', endpoint])) as { stdout: string; stderr: string },
         );
         items = (JSON.parse(stdout) as { items?: GhSearchIssue[] }).items || [];
       } catch (error) {
@@ -155,7 +158,7 @@ export class GhCliGitHubClient implements GitHubClient {
     const pullRequestId = repositoryFullName + ':' + number;
     try {
       const { stdout } = await retryWithBackoff(async () =>
-        (await ghExec([
+        (await this.runGh([
           'api', 'repos/' + repositoryFullName + '/pulls/' + number + '/reviews',
         ])) as { stdout: string; stderr: string },
       );
@@ -177,19 +180,21 @@ export class GhCliGitHubClient implements GitHubClient {
         body: item.body || null,
         url: null,
       }));
-    } catch {
-      return [];
+    } catch (error) {
+      throw new GitHubError(`Failed to fetch reviews for PR #${number} in ${repositoryFullName}: ${String(error)}`);
     }
   }
 
   async getCheckRuns(number: number, repositoryFullName: string, headSha?: string | null): Promise<CheckRun[]> {
     const pullRequestId = repositoryFullName + ':' + number;
     const checks: CheckRun[] = [];
+    let checksCommandSucceeded = false;
+    let checksCommandError: unknown;
 
     // Method 1: Try gh pr checks which handles both GitHub Actions check runs and legacy commit statuses
     try {
       const { stdout } = await retryWithBackoff(async () =>
-        (await ghExec([
+        (await this.runGh([
           'pr', 'checks', String(number), '--repo', repositoryFullName, '--json', 'name,state,bucket,startedAt,completedAt,link',
         ])) as { stdout: string; stderr: string },
       );
@@ -232,16 +237,18 @@ export class GhCliGitHubClient implements GitHubClient {
           commitSha: headSha || null,
         });
       }
+      checksCommandSucceeded = true;
       if (checks.length > 0) return checks;
-    } catch {
+    } catch (error) {
       // Fallback to API check-runs if gh pr checks failed
+      checksCommandError = error;
     }
 
     // Method 2: If headSha is provided, call commit check-runs API
     if (headSha) {
       try {
         const { stdout } = await retryWithBackoff(async () =>
-          (await ghExec([
+          (await this.runGh([
             'api', 'repos/' + repositoryFullName + '/commits/' + headSha + '/check-runs',
           ])) as { stdout: string; stderr: string },
         );
@@ -256,7 +263,10 @@ export class GhCliGitHubClient implements GitHubClient {
             html_url?: string | null;
           }>;
         };
-        for (const run of parsed.check_runs || []) {
+        if (!Array.isArray(parsed.check_runs)) {
+          throw new Error('GitHub API response did not contain a check_runs array.');
+        }
+        for (const run of parsed.check_runs) {
           checks.push({
             id: String(run.id),
             pullRequestId,
@@ -269,12 +279,22 @@ export class GhCliGitHubClient implements GitHubClient {
             commitSha: headSha || null,
           });
         }
-      } catch {
-        // Fallback gracefully
+        return checks;
+      } catch (error) {
+        const primaryResult = checksCommandSucceeded
+          ? 'gh pr checks returned no check runs'
+          : String(checksCommandError);
+        throw new GitHubError(
+          `Failed to fetch check runs for PR #${number} in ${repositoryFullName}: ${primaryResult}; `
+          + `check-runs API fallback failed: ${String(error)}`,
+        );
       }
     }
 
-    return checks;
+    if (checksCommandSucceeded) return checks;
+    throw new GitHubError(
+      `Failed to fetch check runs for PR #${number} in ${repositoryFullName}: ${String(checksCommandError)}`,
+    );
   }
 
   private async enrichPR(pr: PullRequest, repositoryFullName: string, headSha?: string | null): Promise<void> {
@@ -328,7 +348,7 @@ export class GhCliGitHubClient implements GitHubClient {
   private async fetchPullDetail(repositoryFullName: string, number: number): Promise<GhPullDetail | null> {
     try {
       const { stdout } = await retryWithBackoff(async () =>
-        (await ghExec([
+        (await this.runGh([
           'api', 'repos/' + repositoryFullName + '/pulls/' + number,
         ])) as { stdout: string; stderr: string },
       );
