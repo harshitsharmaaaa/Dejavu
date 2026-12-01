@@ -221,6 +221,7 @@ export async function runInit(options: InitOptions = {}): Promise<void> {
       checksSynced = syncRes.checksSynced;
       console.log(`  GitHub account:           @${env.ghUser}`);
       console.log(`  Pull requests discovered: ${prsDiscovered}`);
+      if (syncRes.skipped > 0) console.log(`  PRs skipped by privacy controls: ${syncRes.skipped}`);
       console.log(`  Reviews synchronized:     ${reviewsSynced}`);
       console.log(`  CI checks synchronized:   ${checksSynced}`);
     } catch (err) {

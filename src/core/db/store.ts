@@ -40,6 +40,28 @@ function utc(value: string | null | undefined): string | null {
   return Number.isNaN(parsed.getTime()) ? value : parsed.toISOString();
 }
 
+type RepositoryIdentityRow = {
+  id: string;
+  full_name: string;
+  local_path: string | null;
+  remote_url: string | null;
+};
+
+function matchesGitHubRepositoryName(row: RepositoryIdentityRow, repositoryFullName: string): boolean {
+  const target = repositoryFullName.toLowerCase();
+  const sameSlug = (slug: string | null): boolean => slug !== null && slug.toLowerCase() === target;
+  return sameSlug(row.full_name) ||
+    sameSlug(gitHubSlugFromRemoteUrl(row.remote_url)) ||
+    sameSlug(gitHubSlugFromRemoteUrl(row.full_name));
+}
+
+function matchesPullRequestRepository(
+  row: RepositoryIdentityRow,
+  pr: Pick<PullRequest, 'repositoryId' | 'repositoryFullName'>,
+): boolean {
+  return row.id === pr.repositoryId || matchesGitHubRepositoryName(row, pr.repositoryFullName);
+}
+
 export interface ActivityEventInput {
   id?: string;
   type: string;
@@ -287,6 +309,19 @@ export class Store {
     return id;
   }
 
+  findLocalRepositoryPathsForPullRequest(pr: Pick<PullRequest, 'repositoryId' | 'repositoryFullName'>): string[] {
+    const candidates = this.db.prepare(
+      'SELECT id, full_name, local_path, remote_url FROM repositories',
+    ).all() as RepositoryIdentityRow[];
+    const paths = new Set<string>();
+
+    for (const repo of candidates) {
+      if (!repo.local_path || repo.local_path.toLowerCase().startsWith('remote:')) continue;
+      if (matchesPullRequestRepository(repo, pr)) paths.add(repo.local_path);
+    }
+    return [...paths];
+  }
+
   updateCommandExitStatus(sessionId: string, exitStatus: number, cwd?: string | null): void {
     const latest = this.db.prepare(
       'SELECT id FROM terminal_commands WHERE session_id = ? ORDER BY executed_at DESC LIMIT 1',
@@ -313,18 +348,11 @@ export class Store {
     // preferring local rows over remote-only rows created by older versions.
     const candidates = this.db.prepare(
       'SELECT id, full_name, local_path, remote_url FROM repositories',
-    ).all() as Array<{ id: string; full_name: string; local_path: string | null; remote_url: string | null }>;
+    ).all() as RepositoryIdentityRow[];
     const isLocal = (row: { local_path: string | null }): boolean =>
       Boolean(row.local_path && !row.local_path.startsWith('remote:'));
     candidates.sort((a, b) => Number(isLocal(b)) - Number(isLocal(a)));
-    const target = pr.repositoryFullName.toLowerCase();
-    const sameSlug = (slug: string | null): boolean => slug !== null && slug.toLowerCase() === target;
-    const existingRepo = candidates.find((row) =>
-      sameSlug(row.full_name) ||
-      row.id === pr.repositoryId ||
-      sameSlug(gitHubSlugFromRemoteUrl(row.remote_url)) ||
-      sameSlug(gitHubSlugFromRemoteUrl(row.full_name)),
-    );
+    const existingRepo = candidates.find((row) => matchesPullRequestRepository(row, pr));
     if (existingRepo) {
       repositoryId = existingRepo.id;
       if (existingRepo.full_name !== pr.repositoryFullName) {
@@ -371,9 +399,7 @@ export class Store {
       }>;
       const legacy = legacyCandidates.find((row) =>
         row.local_path?.startsWith('remote:') ||
-        sameSlug(row.full_name) ||
-        sameSlug(gitHubSlugFromRemoteUrl(row.remote_url)) ||
-        sameSlug(gitHubSlugFromRemoteUrl(row.full_name)),
+        matchesGitHubRepositoryName(row, pr.repositoryFullName),
       );
       if (legacy && legacy.id !== id) {
         this.db.prepare('UPDATE reviews SET pull_request_id = ? WHERE pull_request_id = ?').run(id, legacy.id);

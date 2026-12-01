@@ -130,6 +130,7 @@ export function registerSyncCommand(program: Command): void {
               const ghClient = new GhCliGitHubClient();
               const res = await syncGitHub(ghClient, store, { state: 'all', limit: 100 });
               console.log(`    PRs discovered:     ${res.prsDiscovered}`);
+              if (res.skipped > 0) console.log(`    PRs skipped by privacy controls: ${res.skipped}`);
               console.log(`    Reviews synced:     ${res.reviewsSynced}`);
               console.log(`    CI checks synced:   ${res.checksSynced}`);
               if (res.errors.length > 0) {

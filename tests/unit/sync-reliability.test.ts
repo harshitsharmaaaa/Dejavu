@@ -5,6 +5,7 @@ import { syncGitHub } from '../../src/github/sync.js';
 import { MockGitHubClient } from '../../src/github/mock.js';
 import { gitHubSlugFromRemoteUrl } from '../../src/core/repositories/remote.js';
 import { buildProgram } from '../../src/cli/program.js';
+import { addExclusion, setProjectOptOut } from '../../src/services/privacyControl.js';
 
 const NOW = new Date('2026-11-29T12:00:00.000Z');
 
@@ -50,6 +51,75 @@ describe('v0.4 synchronization and data reliability', () => {
     const status = buildSyncStatus(h.context, { now: NOW, environment: environment() });
     expect(status.partial).toBe(true);
     expect(formatSyncStatus(status)).toContain('PARTIAL / INCOMPLETE');
+  });
+
+  it('does not persist or enrich PRs for opted-out local repositories', async () => {
+    const originalAppData = process.env.APPDATA;
+    process.env.APPDATA = h.dir;
+    try {
+      const projectPath = 'C:/private/alpha';
+      h.store.upsertProject(projectPath, 'alpha');
+      h.store.upsertRepository(projectPath, 'local/alpha', 'https://github.com/acme/alpha');
+      const optedOutPR = {
+        repositoryId: 'acme/alpha', repositoryFullName: 'acme/alpha', number: 42, title: 'Private PR',
+        state: 'open', author: 'dev', sourceBranch: 'feature/private', targetBranch: 'main', url: null,
+        createdAt: NOW.toISOString(), updatedAt: NOW.toISOString(), mergedAt: null, closedAt: null,
+        reviewDecision: null, failedChecks: 0, pendingChecks: 0,
+      } as const;
+      h.store.upsertPullRequest({ ...optedOutPR, title: 'Previously collected' });
+      setProjectOptOut(h.store, projectPath, true);
+
+      const client = new MockGitHubClient();
+      const unindexedPR = {
+        ...optedOutPR, repositoryId: 'acme/beta', repositoryFullName: 'acme/beta',
+        number: 43, title: 'Unindexed PR',
+      };
+      client.listPRsAcrossRepositories = async () => [optedOutPR, unindexedPR];
+      const enrichedRepositories: string[] = [];
+      client.getReviews = async (_number, repository) => { enrichedRepositories.push(repository); return []; };
+      client.getCheckRuns = async (_number, repository) => { enrichedRepositories.push(repository); return []; };
+
+      const result = await syncGitHub(client, h.store);
+
+      expect(h.store.listPullRequests().find((pr) => pr.number === 42)?.title).toBe('Previously collected');
+      expect(h.store.listPullRequests().some((pr) => pr.repositoryFullName === 'acme/beta')).toBe(true);
+      expect(h.store.count('reviews')).toBe(0);
+      expect(h.store.count('check_runs')).toBe(0);
+      expect(enrichedRepositories).toEqual(['acme/beta', 'acme/beta']);
+      expect(result.prsDiscovered).toBe(2);
+      expect(result.skipped).toBe(1);
+      expect(result.errors).toEqual([]);
+    } finally {
+      if (originalAppData === undefined) delete process.env.APPDATA;
+      else process.env.APPDATA = originalAppData;
+    }
+  });
+
+  it('does not sync PRs for local repositories excluded by path', async () => {
+    const originalAppData = process.env.APPDATA;
+    process.env.APPDATA = h.dir;
+    try {
+      const projectPath = 'C:/private/alpha';
+      h.store.upsertProject(projectPath, 'alpha');
+      h.store.upsertRepository(projectPath, 'acme/alpha', 'https://github.com/acme/alpha');
+      addExclusion('alpha');
+
+      const client = new MockGitHubClient();
+      client.listPRsAcrossRepositories = async () => [{
+        repositoryId: 'acme/alpha', repositoryFullName: 'acme/alpha', number: 42, title: 'Excluded PR',
+        state: 'open', author: 'dev', sourceBranch: 'feature/private', targetBranch: 'main', url: null,
+        createdAt: NOW.toISOString(), updatedAt: NOW.toISOString(), mergedAt: null, closedAt: null,
+        reviewDecision: null, failedChecks: 0, pendingChecks: 0,
+      }];
+
+      const result = await syncGitHub(client, h.store);
+
+      expect(result.skipped).toBe(1);
+      expect(h.store.count('pull_requests')).toBe(0);
+    } finally {
+      if (originalAppData === undefined) delete process.env.APPDATA;
+      else process.env.APPDATA = originalAppData;
+    }
   });
 
   it('does not advance the checkpoint cursor when enrichment fails', async () => {
