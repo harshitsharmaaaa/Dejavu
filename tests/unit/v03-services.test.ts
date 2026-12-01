@@ -3,7 +3,7 @@ import { createHarness, type TestHarness } from '../support/context.js';
 import { buildBriefing } from '../../src/services/briefing.js';
 import { buildAttention, ATTENTION_RULES } from '../../src/services/attention.js';
 import { buildRecall } from '../../src/services/recall.js';
-import { resolveProject, buildProjectContext } from '../../src/services/projects.js';
+import { resolveProject, buildProjectContext, buildProjectHistory } from '../../src/services/projects.js';
 import { buildSessionsReport, buildSessionDetail } from '../../src/services/sessions.js';
 import { buildContributions } from '../../src/services/contributions.js';
 import { parseSearchQuery, unifiedSearch } from '../../src/services/search.js';
@@ -216,6 +216,49 @@ describe('v0.3 shared intelligence services', () => {
     expect(context.git.branchSource).toBe('branch_observation');
     expect(context.commits.length).toBe(1);
     expect(context.prs.length).toBe(1);
+  });
+
+  it('dates project PR milestones from the corresponding PR lifecycle event', () => {
+    const projectId = h.store.upsertProject('C:/dev/history', 'history', 'scan');
+    const activityAt = '2026-11-29T11:00:00.000Z';
+    h.db.prepare('UPDATE projects SET last_activity_at = ? WHERE id = ?').run(activityAt, projectId);
+    const repoId = h.store.upsertRepository('C:/dev/history', 'acme/history', 'https://github.com/acme/history');
+    const addPr = (pr: {
+      number: number; state: 'open' | 'closed' | 'merged'; createdAt: string | null;
+      updatedAt: string; mergedAt: string | null; closedAt: string | null;
+    }): void => {
+      h.store.upsertPullRequest({
+        repositoryId: repoId, repositoryFullName: 'acme/history', title: `PR ${pr.number}`,
+        author: 'dev', sourceBranch: `feature/${pr.number}`, targetBranch: 'main', url: null,
+        reviewDecision: null, failedChecks: 0, pendingChecks: 0, ...pr,
+      });
+    };
+    addPr({
+      number: 41, state: 'merged', createdAt: '2026-10-01T00:00:00.000Z',
+      updatedAt: '2026-10-05T00:00:00.000Z', mergedAt: '2026-10-05T00:00:00.000Z',
+      closedAt: '2026-10-05T00:00:00.000Z',
+    });
+    addPr({
+      number: 42, state: 'closed', createdAt: '2026-10-02T00:00:00.000Z',
+      updatedAt: '2026-10-06T00:00:00.000Z', mergedAt: null, closedAt: '2026-10-06T00:00:00.000Z',
+    });
+    addPr({
+      number: 43, state: 'open', createdAt: '2026-10-03T00:00:00.000Z',
+      updatedAt: '2026-10-04T00:00:00.000Z', mergedAt: null, closedAt: null,
+    });
+    addPr({
+      number: 44, state: 'open', createdAt: null,
+      updatedAt: '2026-10-07T00:00:00.000Z', mergedAt: null, closedAt: null,
+    });
+
+    const project = resolveProject(h.context, 'history').selected!;
+    const milestones = buildProjectHistory(h.context, project).milestones.filter((item) => item.kind === 'pr');
+
+    expect(milestones.find((item) => item.label === 'PR #41')?.at).toBe('2026-10-05T00:00:00.000Z');
+    expect(milestones.find((item) => item.label === 'PR #42')?.at).toBe('2026-10-06T00:00:00.000Z');
+    expect(milestones.find((item) => item.label === 'PR #43')?.at).toBe('2026-10-03T00:00:00.000Z');
+    expect(milestones.find((item) => item.label === 'PR #44')?.at).toBe('unknown time');
+    expect(milestones.every((item) => item.at !== activityAt)).toBe(true);
   });
 
   it('records GitHub checkpoints and keeps repeated sync idempotent', async () => {
