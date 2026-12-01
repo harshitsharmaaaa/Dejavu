@@ -10,6 +10,8 @@ export interface AppConfig {
   tracking: { enabled: boolean; paused: boolean; shellIntegration: boolean; fileMonitoring: boolean; commandRedaction: boolean; behavior: 'observed-only' };
   github: { autoSync: boolean; syncIntervalHours: number };
   history: { importOnInit: boolean };
+  /** Project paths opted out of all future collection (authoritative for the shell hook). */
+  optedOutProjects: string[];
 }
 
 export const defaultConfig: AppConfig = {
@@ -22,6 +24,7 @@ export const defaultConfig: AppConfig = {
   },
   github: { autoSync: true, syncIntervalHours: 24 },
   history: { importOnInit: true },
+  optedOutProjects: [],
 };
 
 function numberOrNull(value: unknown, fallback: number | null): number | null {
@@ -58,6 +61,9 @@ export function loadConfig(path: string = getConfigPath()): AppConfig {
         syncIntervalHours: typeof github.syncIntervalHours === 'number' && github.syncIntervalHours > 0 ? github.syncIntervalHours : 24,
       },
       history: { importOnInit: history.importOnInit !== false },
+      optedOutProjects: Array.isArray(parsed.optedOutProjects)
+        ? parsed.optedOutProjects.map(String)
+        : [],
     };
   } catch {
     return structuredClone(defaultConfig);

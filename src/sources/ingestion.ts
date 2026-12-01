@@ -172,7 +172,9 @@ export class JsonlEventIngestion {
           }
 
           case 'prompt_at': {
-            if (record.exit !== undefined && record.exit !== null) {
+            // A suppressed prompt must not overwrite the exit status (or cwd)
+            // of an earlier command that was stored from an allowed project.
+            if (record.exit !== undefined && record.exit !== null && !isSuppressed(store, record.cwd)) {
               store.updateCommandExitStatus(session, record.exit, record.cwd);
             }
             result.promptsIngested++;
