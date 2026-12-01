@@ -75,6 +75,9 @@ export function classifyProject(
     if (at) evidence.push({ source, at, detail: redactSecrets(detail) });
   };
 
+  const syncMeta = context.store.getSyncMetadata('github_last_sync');
+  const syncCheckpoint = context.store.getSyncCheckpoint('github_sync');
+  const latestSyncIncomplete = syncCheckpoint !== null && syncCheckpoint.status !== 'ok';
   const repo = context.store.findRepositoryForPath(project.path);
   add('project-metadata', project.lastActivityAt, 'Last observed project activity.');
 
@@ -93,18 +96,29 @@ export function classifyProject(
     add('local-git', status?.observed_at, 'Last working-tree observation.');
 
     const waitingRows = context.db.prepare(
-      `SELECT number, review_decision, failed_checks, updated_at, title
+      `SELECT number, review_decision, failed_checks, updated_at, title, last_sync_at
          FROM pull_requests
         WHERE repository_id = ? AND state = 'open'
           AND (review_decision = 'CHANGES_REQUESTED' OR failed_checks > 0)
         ORDER BY updated_at DESC LIMIT 20`,
     ).all(repo.id) as Array<Record<string, unknown>>;
+    const githubFreshness = classifyFreshness(syncMeta?.value, now);
+    const githubEvidenceFresh = !latestSyncIncomplete && githubFreshness.freshness === 'fresh';
+    let staleGitHubEvidence = false;
     for (const row of waitingRows) {
       const reasons: string[] = [];
       if (row.review_decision === 'CHANGES_REQUESTED') reasons.push('changes requested');
       if (Number(row.failed_checks || 0) > 0) reasons.push(`${row.failed_checks} failed check(s)`);
-      add('github-sync', row.updated_at ? String(row.updated_at) : null,
-        `PR #${Number(row.number)}: ${reasons.join(' and ')}`);
+      const prLastSyncAt = row.last_sync_at ? String(row.last_sync_at) : null;
+      const prFreshness = classifyFreshness(prLastSyncAt, now);
+      if (githubEvidenceFresh && prFreshness.freshness === 'fresh') {
+        add('github-sync', prLastSyncAt, `PR #${Number(row.number)}: ${reasons.join(' and ')}`);
+      } else {
+        staleGitHubEvidence = true;
+      }
+    }
+    if (staleGitHubEvidence) {
+      missingSources.push('github-sync: associated PR observations are stale or unavailable');
     }
   } else {
     missingSources.push('local-git: no repository identity matched by path');
@@ -126,7 +140,6 @@ export function classifyProject(
   ).get(projectPath, projectPath, projectPath) as { started_at: string } | undefined;
   add('session-history', session?.started_at, 'Last observed session with activity in the project directory.');
 
-  const syncMeta = context.store.getSyncMetadata('github_last_sync');
   if (!syncMeta) missingSources.push('github-sync: no successful synchronization recorded');
 
   evidence.sort((a, b) => b.at.localeCompare(a.at));
