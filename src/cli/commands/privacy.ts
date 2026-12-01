@@ -107,9 +107,11 @@ export function registerPrivacyCommands(program: Command): void {
     .description('Add an exclusion pattern used before persistence.')
     .argument('<pattern>', 'Directory name (for example secrets) or a specific path prefix.')
     .action(async (pattern: string) => {
-      const result = addExclusion(pattern);
-      console.log(result.message);
-      if (!result.ok) console.log('Avoid broad patterns such as *, drive roots or relative path components.');
+      await withServices(async (context) => {
+        const result = addExclusion(pattern, context.store);
+        console.log(result.message);
+        if (!result.ok) console.log('Avoid broad patterns such as *, drive roots or relative path components.');
+      });
     });
 
   exclude

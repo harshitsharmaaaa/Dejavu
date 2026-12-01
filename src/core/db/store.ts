@@ -501,6 +501,14 @@ export class Store {
     ).run(source, filePath, lastByteOffset, lastLine, utc(lastEventAt), now);
   }
 
+  resetIngestionCheckpointsForFile(filePath: string): void {
+    this.db.prepare(
+      `UPDATE ingestion_checkpoints
+       SET last_byte_offset = 0, last_line = 0, last_event_at = NULL, updated_at = ?
+       WHERE file_path = ?`,
+    ).run(nowUTC().toISOString(), filePath);
+  }
+
   getSyncMetadata(key: string): { key: string; value: string; updatedAt: string } | null {
     const row = this.db.prepare('SELECT * FROM sync_metadata WHERE key = ?').get(key) as Record<string, unknown> | undefined;
     if (!row) return null;

@@ -102,7 +102,7 @@ describe('v0.4 synchronization and data reliability', () => {
       const projectPath = 'C:/private/alpha';
       h.store.upsertProject(projectPath, 'alpha');
       h.store.upsertRepository(projectPath, 'acme/alpha', 'https://github.com/acme/alpha');
-      addExclusion('alpha');
+      addExclusion('alpha', h.store);
 
       const client = new MockGitHubClient();
       client.listPRsAcrossRepositories = async () => [{

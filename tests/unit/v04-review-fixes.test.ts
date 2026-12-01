@@ -116,7 +116,7 @@ describe('v0.4 bot-review fixes', () => {
       JSON.stringify({ kind: 'command', cwd: 'C:/dev/alpha', command: 'first', session: 's1', at: NOW.toISOString() }),
       JSON.stringify({ kind: 'prompt_at', cwd: 'C:/dev/excluded', exit: 7, session: 's1', at: NOW.toISOString() }),
     ].join('\n') + '\n', 'utf-8');
-    addExclusion('excluded');
+    addExclusion('excluded', h.store);
     new JsonlEventIngestion('review_fix_jsonl').ingest(h.store, spool);
     expect(h.store.listCommands('s1')).toHaveLength(1);
     expect(h.store.listCommands('s1')[0].exit_status).toBeNull();
@@ -156,7 +156,7 @@ describe('v0.4 bot-review fixes', () => {
     mkdirSync(excludedPath, { recursive: true });
     const repoId = h.store.upsertRepository(mainPath, 'acme/alpha');
     h.store.upsertProject(mainPath, 'alpha', 'scan');
-    addExclusion('excluded-ft');
+    addExclusion('excluded-ft', h.store);
     const output = [
       `worktree ${linkedPath}`, 'HEAD abc', 'branch refs/heads/feature', '',
       `worktree ${mainPath}`, 'HEAD def', 'branch refs/heads/main', '',

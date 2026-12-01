@@ -25,7 +25,7 @@ export function normalizeExclusionPattern(pattern: string): string | null {
   return normalized;
 }
 
-export function addExclusion(pattern: string, configPath?: string): { ok: boolean; message: string; exclusions: string[] } {
+export function addExclusion(pattern: string, store: Store, configPath?: string): { ok: boolean; message: string; exclusions: string[] } {
   const config = loadConfig(configPath);
   const normalized = normalizeExclusionPattern(pattern);
   if (!normalized) return { ok: false, message: 'Invalid exclusion pattern. Use a directory name or a specific Windows path.', exclusions: config.exclusions };
@@ -34,7 +34,7 @@ export function addExclusion(pattern: string, configPath?: string): { ok: boolea
   }
   config.exclusions.push(normalized);
   saveConfig(config, configPath);
-  scrubSpoolForConfig(config);
+  scrubSpoolForConfig(config, store);
   return { ok: true, message: `Exclusion added: ${normalized}`, exclusions: config.exclusions };
 }
 
@@ -118,7 +118,7 @@ export function isSuppressed(store: Store, path: string | null | undefined, excl
  * The JSONL spool is a persistence boundary; filtering here complements the
  * pre-write hook check and the ingestion guard.
  */
-export function scrubSpoolForConfig(config: AppConfig): number {
+export function scrubSpoolForConfig(config: AppConfig, store: Store): number {
   const spool = getShellPaths().logPath;
   if (!existsSync(spool)) return 0;
   try {
@@ -138,7 +138,10 @@ export function scrubSpoolForConfig(config: AppConfig): number {
       if (!suppressed) kept.push(line);
     }
     const removed = lines.length - kept.length;
-    if (removed > 0) writeFileSync(spool, kept.length > 0 ? kept.join('\n') + '\n' : '', 'utf-8');
+    if (removed > 0) {
+      store.resetIngestionCheckpointsForFile(spool);
+      writeFileSync(spool, kept.length > 0 ? kept.join('\n') + '\n' : '', 'utf-8');
+    }
     return removed;
   } catch {
     return 0;
@@ -160,7 +163,7 @@ export function setProjectOptOut(
   config.optedOutProjects = next;
   saveConfig(config);
   store.setUserConfig(OPT_OUT_KEY, JSON.stringify([]));
-  if (optedOut) scrubSpoolForConfig(config);
+  if (optedOut) scrubSpoolForConfig(config, store);
   return {
     ok: true,
     message: optedOut ? `Project opted out of future tracking: ${normalized}` : `Project opt-out removed: ${normalized}`,

@@ -52,6 +52,7 @@ export function registerSyncCommand(program: Command): void {
           console.log(`    Lines processed:    ${res.linesProcessed}`);
           console.log(`    Commands ingested:  ${res.commandsIngested}`);
           console.log(`    Prompts ingested:   ${res.promptsIngested}`);
+          if (res.errors > 0) console.log(`    Warning: ${res.errors} malformed spool record(s) skipped.`);
         }
 
         // 2. Git repositories
