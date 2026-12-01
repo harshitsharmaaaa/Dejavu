@@ -341,7 +341,7 @@ export class Store {
       : this.db.prepare('SELECT * FROM terminal_commands ORDER BY executed_at DESC LIMIT ?').all(limit) as Array<Record<string, unknown>>;
   }
 
-  upsertPullRequest(pr: PullRequest): string {
+  upsertPullRequest(pr: PullRequest, options: { preserveEnrichment?: boolean } = {}): string {
     let repositoryId = pr.repositoryId;
     // A local clone may have been indexed with a raw remote URL as its full
     // name, while gh reports the owner/repo slug. Match by either identity,
@@ -377,14 +377,17 @@ export class Store {
          source_branch = excluded.source_branch, target_branch = excluded.target_branch,
          url = excluded.url, created_at = excluded.created_at, updated_at = excluded.updated_at,
          merged_at = excluded.merged_at, closed_at = excluded.closed_at,
-         review_decision = excluded.review_decision, failed_checks = excluded.failed_checks,
-         pending_checks = excluded.pending_checks, last_sync_at = excluded.last_sync_at`,
+         review_decision = CASE WHEN ? THEN pull_requests.review_decision ELSE excluded.review_decision END,
+         failed_checks = CASE WHEN ? THEN pull_requests.failed_checks ELSE excluded.failed_checks END,
+         pending_checks = CASE WHEN ? THEN pull_requests.pending_checks ELSE excluded.pending_checks END,
+         last_sync_at = excluded.last_sync_at`,
     );
     const reconcile = (): void => {
       insert.run(
         id, repositoryId, pr.number, pr.title, pr.state, pr.author, pr.sourceBranch,
         pr.targetBranch, pr.url, utc(pr.createdAt), utc(pr.updatedAt), utc(pr.mergedAt), utc(pr.closedAt),
         pr.reviewDecision, pr.failedChecks, pr.pendingChecks, nowUTC().toISOString(),
+        options.preserveEnrichment ? 1 : 0, options.preserveEnrichment ? 1 : 0, options.preserveEnrichment ? 1 : 0,
       );
 
       // Older versions could store this PR under a synthetic `remote:` row.
@@ -402,6 +405,15 @@ export class Store {
         matchesGitHubRepositoryName(row, pr.repositoryFullName),
       );
       if (legacy && legacy.id !== id) {
+        if (options.preserveEnrichment) {
+          this.db.prepare(
+            `UPDATE pull_requests
+                SET review_decision = COALESCE(review_decision, (SELECT review_decision FROM pull_requests WHERE id = ?)),
+                    failed_checks = MAX(failed_checks, (SELECT failed_checks FROM pull_requests WHERE id = ?)),
+                    pending_checks = MAX(pending_checks, (SELECT pending_checks FROM pull_requests WHERE id = ?))
+              WHERE id = ?`,
+          ).run(legacy.id, legacy.id, legacy.id, id);
+        }
         this.db.prepare('UPDATE reviews SET pull_request_id = ? WHERE pull_request_id = ?').run(id, legacy.id);
         this.db.prepare('UPDATE check_runs SET pull_request_id = ? WHERE pull_request_id = ?').run(id, legacy.id);
         this.db.prepare('UPDATE activity_events SET pr_id = ? WHERE pr_id = ?').run(id, legacy.id);

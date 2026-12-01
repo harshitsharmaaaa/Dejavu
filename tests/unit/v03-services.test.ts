@@ -274,8 +274,9 @@ describe('v0.3 shared intelligence services', () => {
 
   it('preserves failed-check counts when check lookup is unavailable', async () => {
     const noChecks = new MockGitHubClient();
-    noChecks.getCheckRuns = async () => [];
-    await syncGitHub(noChecks, h.store);
+    noChecks.getCheckRuns = async () => { throw new Error('check API unavailable'); };
+    const result = await syncGitHub(noChecks, h.store);
+    expect(result.partial).toBe(true);
     expect(h.store.listPullRequests()[0].failedChecks).toBe(1);
   });
 
