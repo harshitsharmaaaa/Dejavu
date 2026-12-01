@@ -10,6 +10,7 @@ import { GitCliClient } from '../../git/client.js';
 import { GhCliGitHubClient } from '../../github/client.js';
 import { syncGitHub } from '../../github/sync.js';
 import { JsonlEventIngestion } from '../../sources/ingestion.js';
+import { isSuppressed } from '../../services/privacyControl.js';
 
 export interface SyncOptions {
   github?: boolean;
@@ -65,6 +66,9 @@ export function registerSyncCommand(program: Command): void {
 
             const projects = store.listProjects();
             for (const proj of projects) {
+              // Excluded and opted-out projects are never collected, including
+              // Git reads in this synchronization path.
+              if (isSuppressed(store, proj.path, config.exclusions)) continue;
               try {
                 const [branches, commits] = await Promise.all([
                   git.getBranches(proj.path).catch(() => []),

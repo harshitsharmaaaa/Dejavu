@@ -4,12 +4,13 @@
  * reported without revealing secret material and no audit writes records.
  */
 
+import { existsSync, readFileSync, statSync, writeFileSync } from 'fs';
 import type { ServiceContext } from './context.js';
 import type { Store } from '../core/db/store.js';
 import { loadConfig, saveConfig, type AppConfig } from '../core/config/config.js';
 import { containsSuspectedSecret, redactSecrets } from '../core/secrets/redaction.js';
 import { detectEnvironment, type DetectedEnvironment } from '../core/env/detect.js';
-import { getShellStatus, type ShellStatus } from '../shell/powershell.js';
+import { getShellPaths, getShellStatus, type ShellStatus } from '../shell/powershell.js';
 import { getConfigPath } from '../core/paths/paths.js';
 import type { ProjectMatch } from './projects.js';
 
@@ -33,6 +34,7 @@ export function addExclusion(pattern: string, configPath?: string): { ok: boolea
   }
   config.exclusions.push(normalized);
   saveConfig(config, configPath);
+  scrubSpoolForConfig(config);
   return { ok: true, message: `Exclusion added: ${normalized}`, exclusions: config.exclusions };
 }
 
@@ -66,7 +68,8 @@ export function isExcludedPath(path: string, exclusions: string[] = loadConfig()
   return false;
 }
 
-export function getOptedOutPaths(store: Store): string[] {
+/** Legacy opt-outs stored by early v0.4 builds in `user_config`. */
+function legacyOptOutPaths(store: Store): string[] {
   try {
     const parsed: unknown = JSON.parse(store.getUserConfig(OPT_OUT_KEY) || '[]');
     return Array.isArray(parsed) ? parsed.filter((item): item is string => typeof item === 'string') : [];
@@ -75,10 +78,31 @@ export function getOptedOutPaths(store: Store): string[] {
   }
 }
 
-export function isOptedOut(store: Store, path: string): boolean {
+/**
+ * Config is authoritative so the shell hook can read the same opt-out state
+ * before writing to the spool. Legacy database values are still honoured.
+ */
+export function getOptedOutPaths(store: Store): string[] {
+  const config = loadConfig();
+  return config.optedOutProjects.length > 0
+    ? config.optedOutProjects.map(normalizePathForMatch)
+    : legacyOptOutPaths(store).map(normalizePathForMatch);
+}
+
+function isOptedOutByConfig(config: AppConfig, path: string): boolean {
   const normalized = normalizePathForMatch(path);
-  return getOptedOutPaths(store).some((item) => {
-    const candidate = normalizePathForMatch(item);
+  return config.optedOutProjects.some((raw) => {
+    const candidate = normalizePathForMatch(raw);
+    return normalized === candidate || normalized.startsWith(candidate + '/');
+  });
+}
+
+export function isOptedOut(store: Store, path: string): boolean {
+  const config = loadConfig();
+  if (config.optedOutProjects.length > 0) return isOptedOutByConfig(config, path);
+  const normalized = normalizePathForMatch(path);
+  return legacyOptOutPaths(store).some((raw) => {
+    const candidate = normalizePathForMatch(raw);
     return normalized === candidate || normalized.startsWith(candidate + '/');
   });
 }
@@ -89,6 +113,38 @@ export function isSuppressed(store: Store, path: string | null | undefined, excl
   return isOptedOut(store, path) || isExcludedPath(path, exclusions);
 }
 
+/**
+ * Remove already-captured command/prompt records for suppressed directories.
+ * The JSONL spool is a persistence boundary; filtering here complements the
+ * pre-write hook check and the ingestion guard.
+ */
+export function scrubSpoolForConfig(config: AppConfig): number {
+  const spool = getShellPaths().logPath;
+  if (!existsSync(spool)) return 0;
+  try {
+    if (statSync(spool).size > 64 * 1024 * 1024) return 0;
+  } catch {
+    return 0;
+  }
+  try {
+    const lines = readFileSync(spool, 'utf-8').split(/\r?\n/).filter((line) => line.trim() !== '');
+    const kept: string[] = [];
+    for (const line of lines) {
+      let record: { kind?: string; cwd?: string };
+      try { record = JSON.parse(line) as { kind?: string; cwd?: string }; } catch { kept.push(line); continue; }
+      const suppressed = (record.kind === 'command' || record.kind === 'prompt_at')
+        && Boolean(record.cwd)
+        && (isExcludedPath(record.cwd!, config.exclusions) || isOptedOutByConfig(config, record.cwd!));
+      if (!suppressed) kept.push(line);
+    }
+    const removed = lines.length - kept.length;
+    if (removed > 0) writeFileSync(spool, kept.length > 0 ? kept.join('\n') + '\n' : '', 'utf-8');
+    return removed;
+  } catch {
+    return 0;
+  }
+}
+
 export function setProjectOptOut(
   store: Store,
   path: string,
@@ -96,11 +152,15 @@ export function setProjectOptOut(
 ): { ok: boolean; message: string; optedOut: boolean } {
   const normalized = normalizePathForMatch(path);
   if (!normalized || normalized.length < 2) return { ok: false, message: 'Invalid project path.', optedOut: false };
-  const current = getOptedOutPaths(store).map(normalizePathForMatch);
+  const config = loadConfig();
+  const current = (config.optedOutProjects.length > 0 ? config.optedOutProjects : legacyOptOutPaths(store)).map(normalizePathForMatch);
   const next = optedOut
     ? Array.from(new Set([...current, normalized]))
     : current.filter((item) => item !== normalized);
-  store.setUserConfig(OPT_OUT_KEY, JSON.stringify(next));
+  config.optedOutProjects = next;
+  saveConfig(config);
+  store.setUserConfig(OPT_OUT_KEY, JSON.stringify([]));
+  if (optedOut) scrubSpoolForConfig(config);
   return {
     ok: true,
     message: optedOut ? `Project opted out of future tracking: ${normalized}` : `Project opt-out removed: ${normalized}`,
@@ -262,20 +322,38 @@ export interface ForgottenProject {
   applied: boolean;
 }
 
+/** Literal, separator-bounded path match: no LIKE wildcards from `_` or `%`. */
+function literalPathClause(column: string): string {
+  return `lower(replace(${column}, '\\', '/')) = ? OR substr(lower(replace(${column}, '\\', '/')), 1, length(?) + 1) = ? || '/'`;
+}
+
+function literalPathParams(projectPath: string): unknown[] {
+  return [projectPath, projectPath, projectPath];
+}
+
 function forgetCounts(context: ServiceContext, project: ProjectMatch): Record<string, number> {
   const repo = context.store.findRepositoryForPath(project.path);
-  const count = (sql: string, params: unknown[]): number =>
-    Number((context.db.prepare(sql).get(...params) as { total: number }).total || 0);
+  const projectPath = normalizePathForMatch(project.path);
+  const clause = literalPathClause('c.cwd');
+  const params = literalPathParams(projectPath);
+  const count = (sql: string, values: unknown[]): number =>
+    Number((context.db.prepare(sql).get(...values) as { total: number }).total || 0);
   return {
-    activity_events: count('SELECT COUNT(*) AS total FROM activity_events WHERE project_id = ?', [project.id]),
+    activity_events_project: count('SELECT COUNT(*) AS total FROM activity_events WHERE project_id = ?', [project.id]),
+    activity_events_repository: repo ? count('SELECT COUNT(*) AS total FROM activity_events WHERE repository_id = ?', [repo.id]) : 0,
     file_events: count('SELECT COUNT(*) AS total FROM file_events WHERE project_id = ?', [project.id]),
     handoffs: count('SELECT COUNT(*) AS total FROM handoffs WHERE project_id = ?', [project.id]),
     project_states: count('SELECT COUNT(*) AS total FROM project_states WHERE project_id = ?', [project.id]),
-    terminal_commands: count(
-      'SELECT COUNT(*) AS total FROM terminal_commands WHERE lower(replace(cwd, \'\\\', \'/\')) = ? OR lower(replace(cwd, \'\\\', \'/\')) LIKE ?',
-      [normalizePathForMatch(project.path), normalizePathForMatch(project.path) + '/%'],
-    ),
+    worktrees: repo ? count('SELECT COUNT(*) AS total FROM worktrees WHERE repository_id = ?', [repo.id]) : 0,
+    commits: repo ? count('SELECT COUNT(*) AS total FROM commits WHERE repository_id = ?', [repo.id]) : 0,
     git_status_observations: repo ? count('SELECT COUNT(*) AS total FROM git_status_observations WHERE repository_id = ?', [repo.id]) : 0,
+    terminal_commands: count(`SELECT COUNT(*) AS total FROM terminal_commands c WHERE ${literalPathClause('c.cwd')}`, params),
+    sessions: count(
+      `SELECT COUNT(*) AS total FROM sessions s
+        WHERE EXISTS (SELECT 1 FROM terminal_commands c WHERE c.session_id = s.id AND ${clause})
+          AND NOT EXISTS (SELECT 1 FROM terminal_commands c WHERE c.session_id = s.id AND NOT (${clause}))`,
+      [...params, ...params],
+    ),
   };
 }
 
@@ -290,6 +368,8 @@ export function forgetProject(context: ServiceContext, project: ProjectMatch, co
   if (!confirmed) return { project, preview, preserved, applied: false };
   const repo = context.store.findRepositoryForPath(project.path);
   const projectPath = normalizePathForMatch(project.path);
+  const clause = literalPathClause('c.cwd');
+  const params = literalPathParams(projectPath);
   context.db.transaction(() => {
     context.db.prepare('DELETE FROM handoffs WHERE project_id = ?').run(project.id);
     context.db.prepare('DELETE FROM project_states WHERE project_id = ?').run(project.id);
@@ -302,13 +382,13 @@ export function forgetProject(context: ServiceContext, project: ProjectMatch, co
       context.db.prepare('DELETE FROM activity_events WHERE repository_id = ?').run(repo.id);
     }
     const sessions = context.db.prepare(
-      'SELECT DISTINCT session_id FROM terminal_commands WHERE lower(replace(cwd, \'\\\', \'/\')) = ? OR lower(replace(cwd, \'\\\', \'/\')) LIKE ?',
-    ).all(projectPath, projectPath + '/%') as Array<{ session_id: string }>;
-    context.db.prepare(
-      'DELETE FROM terminal_commands WHERE lower(replace(cwd, \'\\\', \'/\')) = ? OR lower(replace(cwd, \'\\\', \'/\')) LIKE ?',
-    ).run(projectPath, projectPath + '/%');
+      `SELECT DISTINCT c.session_id AS session_id FROM terminal_commands c WHERE ${clause}`,
+    ).all(...params) as Array<{ session_id: string }>;
+    context.db.prepare(`DELETE FROM terminal_commands WHERE ${literalPathClause('cwd')}`).run(...literalPathParams(projectPath));
     for (const session of sessions) {
-      context.db.prepare('DELETE FROM sessions WHERE id = ? AND command_count = 0').run(session.session_id);
+      context.db.prepare(
+        'DELETE FROM sessions WHERE id = ? AND NOT EXISTS (SELECT 1 FROM terminal_commands WHERE session_id = sessions.id)',
+      ).run(session.session_id);
     }
   })();
   return { project, preview, preserved, applied: true };

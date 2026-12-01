@@ -18,8 +18,17 @@ const NOW = new Date('2026-11-29T12:00:00.000Z');
 
 describe('v0.4 privacy control center', () => {
   let h: TestHarness;
-  beforeEach(() => { h = createHarness(NOW); });
-  afterEach(() => h.cleanup());
+  let originalAppData: string | undefined;
+  beforeEach(() => {
+    h = createHarness(NOW);
+    originalAppData = process.env.APPDATA;
+    process.env.APPDATA = h.dir;
+  });
+  afterEach(() => {
+    h.cleanup();
+    if (originalAppData === undefined) delete process.env.APPDATA;
+    else process.env.APPDATA = originalAppData;
+  });
 
   function project(): ProjectMatch {
     const id = h.store.upsertProject(h.dir, 'alpha', 'scan');

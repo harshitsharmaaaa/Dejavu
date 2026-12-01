@@ -18,12 +18,14 @@ const SECRET_PATTERNS: RegExp[] = [
   /(Bearer\s+[A-Za-z0-9._~+/=-]{10,})/gi,
   // Connection strings with embedded credentials.
   /([A-Za-z][A-Za-z0-9+.-]*:\/\/)[^\s:@/]+:[^\s@/]+@[^\s/]+/g,
-  // Common secret assignments, including AWS secret access keys.
-  /(?:\b|_)(password|passwd|secret|token|api[_-]?key|access[_-]?key|client[_-]?secret|aws_secret_access_key)\s*[:=]\s*['"]?[^\s'"&;]+/gi,
-  // v0.4 corpus additions: provider access keys and generic credential names.
+  // Credential assignments are matched as complete values. Quoted values may
+  // contain spaces, `&` or `;`, so masking must consume the closing quote and
+  // leave no usable suffix behind. Ordinary assignments such as
+  // `BRANCH=feature/auth` do not match a credential key and remain unchanged.
+  /(?:\b|_)(?:password|passwd|secret|token|api[_-]?key|apikey|access[_-]?key|access[_-]?token|client[_-]?secret|aws_secret_access_key|secret[_-]?key|private[_-]?key|auth[_-]?token)\s*[:=]\s*("[^"]*"|'[^']*'|[^\s;&]+)/gi,
+  // v0.4 corpus additions: provider access keys.
   /(AKIA[0-9A-Z]{16})/g,
   /(xoxe[A-Za-z0-9-]{10,})/g,
-  /(?:\b|_)(?:access[_-]?token|apikey|secret[_-]?key|private[_-]?key|auth[_-]?token)\s*[:=]\s*['"]?[A-Za-z0-9._~+/=-]{8,}/gi,
 ];
 
 export function redactSecrets(input: string): string {
