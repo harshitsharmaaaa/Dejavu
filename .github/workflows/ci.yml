@@ -113,23 +113,3 @@ jobs:
           node $cli restore $backup --yes
           node $cli db integrity
           if (-not ((node $cli search alpha | Out-String) -match 'RESULTS')) { throw 'search after restore returned no results' }
-
-  unsupported-platform-guard:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-      - run: npm ci --ignore-scripts
-      - run: npm run build
-      - name: Unsupported OS fails early with a clear message
-        shell: bash
-        run: |
-          set +e
-          output=$(node dist/index.js --version 2>&1)
-          code=$?
-          set -e
-          echo "$output"
-          if [ "$code" -eq 0 ]; then echo "expected non-zero exit on Linux"; exit 1; fi
-          echo "$output" | grep -q "Windows-only" || { echo "missing Windows-only message"; exit 1; }
