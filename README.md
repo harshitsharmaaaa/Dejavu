@@ -8,6 +8,12 @@ Version 0.4 adds **context intelligence**: deterministic, explainable contextual
 
 It runs entirely on your machine. No cloud telemetry, no analytics, no AI API, no stored GitHub tokens.
 
+## Product preview
+
+![DEJAVU v0.4.0 dashboard](docs/images/dashboard-v0.4.0.png)
+
+The full-screen dashboard brings local projects, Git history, GitHub signals, terminal sessions, handoff context and attention items into one readable workspace.
+
 ## Why it exists
 
 Terminal history, Git history and GitHub notifications live in separate places. DEJAVU joins them using explicit, attributable associations and preserves provenance and confidence for every observation. It reports missing data as missing — never as a successful empty result.
@@ -102,7 +108,48 @@ Views: Overview, Projects, Git, Pull Requests, Timeline, Search, Sessions, Brief
 
 v0.4 enriches existing views without adding new sidebar entries: Overview shows the latest handoff and worktree count; Projects show lifecycle state; Briefing includes continuation steps; Privacy shows actual collection configuration and exclusions; Diagnostics show sync checkpoint health. Navigation digits and responsive width behaviour are unchanged.
 
-Actual screenshots are in [docs/images](docs/images).
+
+## Screenshots / product tour
+
+These are genuine captures of the v0.4.0 Ink terminal interface using an isolated local demo workspace. They show the current shell, navigation, data density and privacy boundaries.
+
+### Activity and project context
+
+![DEJAVU activity timeline](docs/images/activity-timeline-v0.4.0.png)
+
+The timeline groups observed Git, GitHub, terminal and file events by local date, with source filters and attributable branches.
+
+![DEJAVU Git workspace](docs/images/project-intelligence-v0.4.0.png)
+
+The Git workspace surfaces indexed commits, branches and repository context without mixing local Git activity with GitHub metrics.
+
+![DEJAVU briefing and handoff](docs/images/briefing-handoff-v0.4.0.png)
+
+The briefing combines observed milestones, project branches, handoff context and evidence-based attention signals for continuing work.
+
+### GitHub intelligence and recall
+
+![DEJAVU pull request intelligence](docs/images/github-pull-requests-v0.4.0.png)
+
+Pull requests show review state, CI state, freshness and filters together; unknown checks are never presented as passing.
+
+![DEJAVU contribution intelligence](docs/images/github-contributions-v0.4.0.png)
+
+Contribution reporting keeps GitHub activity and local Git commits separate and explains the observed-period heatmap.
+
+![DEJAVU search and recall](docs/images/search-recall-v0.4.0.png)
+
+Unified search recalls commits, pull requests and stored commands from the local SQLite activity store.
+
+### Privacy and diagnostics
+
+![DEJAVU privacy controls](docs/images/privacy-controls-v0.4.0.png)
+
+The privacy view shows what this machine is configured to collect, what is never collected, retention and exclusions.
+
+![DEJAVU diagnostics and sync health](docs/images/diagnostics-v0.4.0.png)
+
+Diagnostics report database integrity, synchronization freshness, checkpoints, worktrees, handoffs and stored-record counts without destructive actions.
 
 ## Privacy
 
