@@ -1,6 +1,34 @@
 # Changelog
 
-All notable changes are documented here. v0.3 is the Developer Intelligence Upgrade.
+All notable changes are documented here. v0.3 was the Developer Intelligence Upgrade; v0.4 is the Context Intelligence Upgrade.
+
+## 0.4.0
+
+### Added
+- Contextual handoff engine (`dejavu handoff`, `handoff --project`) with structured working state, recent activity, GitHub context, continuation recommendations, evidence, confidence and freshness; persisted in SQLite with transactional writes.
+- Project lifecycle intelligence (`projects --attention`, `project --state`, `project --history`) with deterministic active/paused/waiting/dormant/unknown states and explainable evidence.
+- Git worktree intelligence (`dejavu worktrees`, `--all`) using read-only porcelain metadata, plus `branches --diverged` upstream divergence.
+- Privacy Control Center: `privacy preview`, `privacy audit`, `privacy exclude list|add|remove`, `privacy opt-out` and preview-first `privacy forget`.
+- `dejavu sync --status` and `dejavu doctor --verbose` for synchronization health and actual configuration boundaries.
+- v0.4 context information in existing Overview, Projects, Briefing, Privacy and Diagnostics dashboard views; no new sidebar entries.
+
+### Improved
+- Handoffs, lifecycle classification and worktree discovery honour exclusions and per-project opt-out before persistence.
+- Redaction corpus extended for provider access keys, AWS key IDs and prefixed credential assignments.
+- Branch analysis now reports upstream ahead/behind counts from one bounded read-only Git call.
+
+### Fixed
+- Partial GitHub synchronization no longer advances the checkpoint cursor; incomplete work is not marked as processed.
+- A partial checkpoint can no longer be reported as a successful synchronization.
+- `gh` subprocesses now hide console windows on Windows.
+
+### Security and privacy
+- New stored-record audit reports record type, safe identifier and location without displaying suspected secrets, and never rewrites records.
+- No terminal output, file contents, tokens, cloud telemetry or AI API dependency was introduced.
+
+### Compatibility
+- Windows 10/11 x64 only; Node.js 22+; schema version 4 (additive migration, backward compatible with v0.3 databases).
+- Version bumped to 0.4.0. No release tag or npm publication was created by this branch.
 
 ## 0.3.1
 

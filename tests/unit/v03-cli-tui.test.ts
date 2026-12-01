@@ -21,7 +21,7 @@ describe('v0.3 CLI and TUI integration', () => {
     expect(git.commands.map((c) => c.name())).toEqual(expect.arrayContaining(['status', 'overview', 'changes']));
     const db = program.commands.find((c) => c.name() === 'db')!;
     expect(db.commands.map((c) => c.name())).toEqual(expect.arrayContaining(['stats', 'optimize', 'integrity']));
-    expect(VERSION).toBe('0.3.1');
+    expect(VERSION).toBe('0.4.0');
   });
 
   it('honours Commander --no-fresh parsing for recall', () => {

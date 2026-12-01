@@ -1,8 +1,10 @@
-# DEJAVU
+# DEJAVU v0.4.0
 
 **Local-first developer activity intelligence for Windows.**
 
-DEJAVU is your developer memory. It reconstructs, organizes and connects your terminal sessions, projects, Git activity and GitHub pull requests so you can answer: *what was I working on, where did I leave off, and what needs my attention?*
+DEJAVU is your developer memory. It reconstructs, organizes and connects your terminal sessions, projects, Git activity and GitHub pull requests so you can answer: *what was I working on, what is the current state, what changed while I was away, and where should I continue?*
+
+Version 0.4 adds **context intelligence**: deterministic, explainable contextual handoffs, project lifecycle states, Git worktree and branch intelligence, a fuller privacy control center, and accurate synchronization status. It remains local-first, privacy-conscious and usable without any AI API.
 
 It runs entirely on your machine. No cloud telemetry, no analytics, no AI API, no stored GitHub tokens.
 
@@ -63,17 +65,27 @@ dejavu init --non-interactive --scan-root C:\dev --skip-github --skip-shell --sk
 dejavu                         # full-screen interactive dashboard (TTY only)
 dejavu briefing                # daily developer briefing
 dejavu briefing --weekly       # weekly briefing
+dejavu handoff [--project <name>]  # structured contextual handoff (persisted locally)
 dejavu recall [project]        # reconstruct project context
 dejavu resume [project]        # safe, explicit resume options
 dejavu attention               # prioritized attention center
-dejavu git status [path]       # read-only working-tree observation
+dejavu projects --attention    # projects with evidence-based attention signals
+dejavu project <name> --state  # lifecycle state with reason and evidence
+dejavu project <name> --history # milestones and recorded state changes
+dejavu worktrees [--all]       # read-only worktree relationships
 dejavu branches --stale        # inactive branches (never a delete recommendation)
+dejavu branches --diverged     # branches with ahead/behind divergence
 dejavu prs --attention         # PR attention signals
 dejavu contributions           # observed contribution metrics
 dejavu search "auth" --type commit
 dejavu sessions                # reconstructed sessions
 dejavu report --weekly --format markdown
-dejavu privacy                 # privacy audit
+dejavu privacy                 # privacy audit with secret-safe stored-record scan
+dejavu privacy preview         # what this machine is configured to collect
+dejavu privacy exclude add <pattern> / list / remove <pattern>
+dejavu privacy opt-out <project>   # stop tracking one project
+dejavu sync --status           # last successful/attempted sync, partial work
+dejavu doctor --verbose        # diagnostics plus sync and privacy preview
 dejavu cleanup --dry-run       # retention preview
 dejavu db stats                # database statistics
 dejavu backup                  # WAL-safe backup
@@ -88,6 +100,8 @@ See [docs/CLI_REFERENCE.md](docs/CLI_REFERENCE.md) for all commands and options.
 
 Views: Overview, Projects, Git, Pull Requests, Timeline, Search, Sessions, Briefing, Attention, Contributions, Privacy, Database, Settings, Diagnostics.
 
+v0.4 enriches existing views without adding new sidebar entries: Overview shows the latest handoff and worktree count; Projects show lifecycle state; Briefing includes continuation steps; Privacy shows actual collection configuration and exclusions; Diagnostics show sync checkpoint health. Navigation digits and responsive width behaviour are unchanged.
+
 Actual screenshots are in [docs/images](docs/images).
 
 ## Privacy
@@ -96,12 +110,32 @@ Actual screenshots are in [docs/images](docs/images).
 - File contents are never collected; only paths and change types when monitoring is explicitly enabled.
 - GitHub tokens are never stored; synchronization uses the `gh` CLI.
 - Exclusions, redaction and retention are configurable via `dejavu config`.
+- `dejavu privacy preview` reports actual collectors and settings; `dejavu privacy audit` scans stored records for suspected secrets without printing them.
+- `dejavu privacy exclude` and `dejavu privacy opt-out` stop future collection before persistence. Existing records are never deleted silently; `dejavu privacy forget <project> --dry-run` previews explicit deletion and `--yes` applies it.
 - Shell profile changes are marker-guarded, backed up and reversible with `dejavu shell disable`.
 
-Full details: [docs/PRIVACY.md](docs/PRIVACY.md) and `dejavu privacy`.
+Full details: [docs/PRIVACY.md](docs/PRIVACY.md), [docs/PRIVACY_CONTROL.md](docs/PRIVACY_CONTROL.md) and `dejavu privacy`.
+
+## Context intelligence in v0.4
+
+- **Handoffs** (`dejavu handoff`) reconstruct working state, recent activity, GitHub context and possible next steps from observed evidence. Every important field carries a source, availability and a qualitative confidence level; missing sources are reported as unavailable.
+- **Lifecycle** states (`active`, `paused`, `waiting`, `dormant`, `unknown`) are deterministic, explainable and never productivity scores.
+- **Worktree intelligence** uses read-only `git worktree list --porcelain`; linked worktrees stay attached to their repository identity. No Git mutation is performed.
+- **Sync status** (`dejavu sync --status`) distinguishes partial synchronization from success and never shows credentials.
+
+See [docs/HANDOFF.md](docs/HANDOFF.md), [docs/PROJECT_LIFECYCLE.md](docs/PROJECT_LIFECYCLE.md), [docs/WORKTREES.md](docs/WORKTREES.md) and the [implementation plan](docs/v0.4-implementation-plan.md).
+
+## Known limitations
+
+- Handoffs cannot report activity that was never collected; absence of evidence is labelled unavailable, not treated as inactivity.
+- GitHub context requires an authenticated GitHub CLI and a synchronized local repository identity; branch names alone never associate a PR.
+- Lifecycle thresholds are intentionally simple; no task-level inference or productivity scoring is performed.
+- Linked worktrees are discovered only for repositories already indexed locally; a repository with no Git metadata is reported as unavailable.
+- Full-screen dashboard requires an interactive Windows terminal; CLI commands work in non-TTY sessions.
 
 ## Documentation
 
+- [v0.4 implementation plan](docs/v0.4-implementation-plan.md) · [Handoff](docs/HANDOFF.md) · [Lifecycle](docs/PROJECT_LIFECYCLE.md) · [Worktrees](docs/WORKTREES.md) · [Privacy control](docs/PRIVACY_CONTROL.md)
 - [v0.3 plan](docs/V0.3_PLAN.md) and [v0.3 architecture](docs/V0.3_ARCHITECTURE.md)
 - [Briefing](docs/BRIEFING.md) · [Project recall](docs/PROJECT_RECALL.md) · [Attention](docs/ATTENTION.md)
 - [Sessions](docs/SESSION_INTELLIGENCE.md) · [Contributions](docs/CONTRIBUTIONS.md) · [Search](docs/SEARCH.md)
