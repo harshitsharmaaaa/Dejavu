@@ -6,6 +6,7 @@ import {
 } from '../../src/services/lifecycle.js';
 import type { ProjectMatch } from '../../src/services/projects.js';
 import { buildProgram } from '../../src/cli/program.js';
+import { buildAttention } from '../../src/services/attention.js';
 
 const NOW = new Date('2026-11-29T12:00:00.000Z');
 const DAYS = 86_400_000;
@@ -70,10 +71,106 @@ describe('v0.4 project lifecycle intelligence', () => {
       createdAt: NOW.toISOString(), updatedAt: NOW.toISOString(), mergedAt: null, closedAt: null,
       reviewDecision: 'CHANGES_REQUESTED', failedChecks: 1, pendingChecks: 0,
     });
+    h.store.setSyncMetadata('github_last_sync', NOW.toISOString());
     const report = classifyProject(h.context, p, { now: NOW });
     expect(report.state).toBe('waiting');
     expect(report.evidence.some((item) => item.source === 'github-sync')).toBe(true);
     expect(JSON.stringify(report.evidence)).not.toContain('ghp_abcdefghijklmnopqrstuvwxyz1234567890');
+  });
+
+  it('does not classify stale GitHub dependencies as current waiting evidence', () => {
+    const p = project();
+    const repoId = h.store.upsertRepository('C:/dev/alpha', 'acme/alpha', 'https://github.com/acme/alpha');
+    const stale = new Date(NOW.getTime() - 60 * DAYS).toISOString();
+    h.store.upsertPullRequest({
+      repositoryId: repoId, repositoryFullName: 'acme/alpha', number: 12, title: 'Old blocked PR',
+      state: 'open', author: 'dev', sourceBranch: 'feature/a', targetBranch: 'main', url: null,
+      createdAt: stale, updatedAt: stale, mergedAt: null, closedAt: null,
+      reviewDecision: 'CHANGES_REQUESTED', failedChecks: 1, pendingChecks: 0,
+    });
+    h.db.prepare('UPDATE pull_requests SET last_sync_at = ? WHERE repository_id = ?').run(NOW.toISOString(), repoId);
+    h.store.setSyncMetadata('github_last_sync', stale);
+
+    const report = classifyProject(h.context, p, { now: NOW });
+    const attention = buildAttention(h.context, {
+      now: NOW, includeProjects: false, includeDatabaseCheck: false,
+    });
+
+    expect(report.state).toBe('active');
+    expect(report.evidence.some((item) => item.source === 'github-sync')).toBe(false);
+    expect(report.missingSources).toContain('github-sync: associated PR observations are stale or unavailable');
+    expect(attention.items.some((item) => item.kind === 'stale-sync' && item.freshness === 'stale')).toBe(true);
+    expect(attention.items.some((item) => item.kind === 'failed-ci' && item.freshness === 'stale')).toBe(true);
+  });
+
+  it('does not trust recent PR timestamps after a partial GitHub sync', () => {
+    const p = project();
+    const repoId = h.store.upsertRepository('C:/dev/alpha', 'acme/alpha', 'https://github.com/acme/alpha');
+    h.store.upsertPullRequest({
+      repositoryId: repoId, repositoryFullName: 'acme/alpha', number: 12, title: 'Partially refreshed PR',
+      state: 'open', author: 'dev', sourceBranch: 'feature/a', targetBranch: 'main', url: null,
+      createdAt: NOW.toISOString(), updatedAt: NOW.toISOString(), mergedAt: null, closedAt: null,
+      reviewDecision: 'CHANGES_REQUESTED', failedChecks: 1, pendingChecks: 0,
+    });
+    h.store.setSyncMetadata('github_last_sync', new Date(NOW.getTime() - 60 * 60 * 1000).toISOString());
+    h.store.setSyncCheckpoint({
+      source: 'github_sync', lastAttemptAt: NOW.toISOString(), status: 'partial',
+    });
+
+    const report = classifyProject(h.context, p, { now: NOW });
+    const attention = buildAttention(h.context, {
+      now: NOW, includeProjects: false, includeDatabaseCheck: false,
+    });
+
+    expect(report.state).toBe('active');
+    expect(report.evidence.some((item) => item.source === 'github-sync')).toBe(false);
+    expect(attention.items.some((item) => item.kind === 'failed-ci' && item.freshness === 'stale')).toBe(true);
+    expect(attention.items.some((item) => item.kind === 'stale-sync')).toBe(true);
+  });
+
+  it('does not treat an old PR observation as fresh after a successful sync', () => {
+    const p = project();
+    const repoId = h.store.upsertRepository('C:/dev/alpha', 'acme/alpha', 'https://github.com/acme/alpha');
+    const stale = new Date(NOW.getTime() - 60 * DAYS).toISOString();
+    h.store.upsertPullRequest({
+      repositoryId: repoId, repositoryFullName: 'acme/alpha', number: 12, title: 'Unrefreshed blocked PR',
+      state: 'open', author: 'dev', sourceBranch: 'feature/a', targetBranch: 'main', url: null,
+      createdAt: stale, updatedAt: stale, mergedAt: null, closedAt: null,
+      reviewDecision: 'CHANGES_REQUESTED', failedChecks: 1, pendingChecks: 0,
+    });
+    h.db.prepare('UPDATE pull_requests SET last_sync_at = ? WHERE repository_id = ?').run(stale, repoId);
+    h.store.setSyncMetadata('github_last_sync', NOW.toISOString());
+
+    const report = classifyProject(h.context, p, { now: NOW });
+    const attention = buildAttention(h.context, {
+      now: NOW, includeProjects: false, includeDatabaseCheck: false,
+    });
+
+    expect(report.state).toBe('active');
+    expect(report.evidence.some((item) => item.source === 'github-sync')).toBe(false);
+    expect(attention.items.some((item) => item.kind === 'failed-ci' && item.freshness === 'stale')).toBe(true);
+  });
+
+  it('does not infer PR freshness when its observation timestamp is missing', () => {
+    const p = project();
+    const repoId = h.store.upsertRepository('C:/dev/alpha', 'acme/alpha', 'https://github.com/acme/alpha');
+    h.store.upsertPullRequest({
+      repositoryId: repoId, repositoryFullName: 'acme/alpha', number: 12, title: 'Unobserved blocked PR',
+      state: 'open', author: 'dev', sourceBranch: 'feature/a', targetBranch: 'main', url: null,
+      createdAt: NOW.toISOString(), updatedAt: NOW.toISOString(), mergedAt: null, closedAt: null,
+      reviewDecision: 'CHANGES_REQUESTED', failedChecks: 1, pendingChecks: 0,
+    });
+    h.db.prepare('UPDATE pull_requests SET last_sync_at = NULL WHERE repository_id = ?').run(repoId);
+    h.store.setSyncMetadata('github_last_sync', NOW.toISOString());
+
+    const report = classifyProject(h.context, p, { now: NOW });
+    const attention = buildAttention(h.context, {
+      now: NOW, includeProjects: false, includeDatabaseCheck: false,
+    });
+
+    expect(report.state).toBe('active');
+    expect(report.evidence.some((item) => item.source === 'github-sync')).toBe(false);
+    expect(attention.items.some((item) => item.kind === 'failed-ci' && item.freshness === 'unknown')).toBe(true);
   });
 
   it('returns unknown when evidence is insufficient, without forcing a state', () => {

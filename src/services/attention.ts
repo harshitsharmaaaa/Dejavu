@@ -78,7 +78,16 @@ export function buildAttention(context: ServiceContext, options: AttentionOption
 
   const syncMeta = context.store.getSyncMetadata('github_last_sync');
   const lastSyncAt = syncMeta?.value ?? null;
-  const freshness = classifyFreshness(lastSyncAt, now, staleHours);
+  const storedFreshness = classifyFreshness(lastSyncAt, now, staleHours);
+  const syncCheckpoint = context.store.getSyncCheckpoint('github_sync');
+  const syncIncomplete = syncCheckpoint !== null && syncCheckpoint.status !== 'ok';
+  const freshness = syncIncomplete
+    ? {
+      ...storedFreshness,
+      freshness: 'stale' as const,
+      label: `latest synchronization attempt is ${String(syncCheckpoint.status)}; last successful sync ${storedFreshness.label}`,
+    }
+    : storedFreshness;
   const prCount = context.store.count('pull_requests');
 
   const prRows = context.db.prepare(
@@ -93,13 +102,18 @@ export function buildAttention(context: ServiceContext, options: AttentionOption
   for (const row of prRows) {
     const repository = row.repository_name ? String(row.repository_name) : null;
     const prNumber = Number(row.number);
-    const prLastSync = row.last_sync_at ? String(row.last_sync_at) : lastSyncAt;
-    const prFreshness = classifyFreshness(prLastSync, now, staleHours);
+    const prLastSync = row.last_sync_at ? String(row.last_sync_at) : null;
+    const recordFreshness = classifyFreshness(prLastSync, now, staleHours);
+    const prFreshness = freshness.freshness === 'stale' || recordFreshness.freshness === 'stale'
+      ? freshness.freshness === 'stale' ? freshness : recordFreshness
+      : freshness.freshness === 'unknown' || recordFreshness.freshness === 'unknown'
+        ? freshness.freshness === 'unknown' ? freshness : recordFreshness
+        : recordFreshness;
     const base = {
       repository,
       prNumber,
       projectName: null,
-      lastSyncAt: prLastSync,
+      lastSyncAt: freshness.freshness === 'stale' ? lastSyncAt : prLastSync,
       freshness: prFreshness.freshness,
       freshnessLabel: prFreshness.label,
     };
