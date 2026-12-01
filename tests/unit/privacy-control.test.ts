@@ -1,4 +1,4 @@
-import { appendFileSync, mkdirSync, statSync, writeFileSync } from 'fs';
+import { appendFileSync, closeSync, mkdirSync, openSync, readFileSync, statSync, writeFileSync, writeSync } from 'fs';
 import { join } from 'path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { createHarness, type TestHarness } from '../support/context.js';
@@ -114,6 +114,33 @@ describe('v0.4 privacy control center', () => {
     const result = ingestion.ingest(h.store, spool);
     expect(result.errors).toBe(0);
     expect(h.store.listCommands('scrub-session').some((row) => row.command === laterCommand)).toBe(true);
+  });
+
+  it('scrubs excluded records from spool files larger than 64 MiB', () => {
+    const spool = getShellPaths().logPath;
+    mkdirSync(join(h.dir, 'dejavu', 'shell'), { recursive: true });
+    const record = (cwd: string, command: string): string => JSON.stringify({
+      kind: 'command', at: NOW.toISOString(), session: 'large-spool-session', command, cwd,
+    });
+    const excludedLine = record('C:/dev/excluded', 'secret activity');
+    const allowedLine = record('C:/dev/allowed', 'safe activity');
+    const descriptor = openSync(spool, 'w');
+    const blankChunk = Buffer.alloc(1024 * 1024, 0x20);
+    const writeAll = (data: Buffer): void => {
+      let offset = 0;
+      while (offset < data.length) offset += writeSync(descriptor, data, offset, data.length - offset);
+    };
+    try {
+      writeAll(Buffer.from(`${excludedLine}\n`, 'utf-8'));
+      for (let index = 0; index < 65; index++) writeAll(blankChunk);
+      writeAll(Buffer.from(`\n${allowedLine}\n`, 'utf-8'));
+    } finally {
+      closeSync(descriptor);
+    }
+
+    expect(statSync(spool).size).toBeGreaterThan(64 * 1024 * 1024);
+    expect(addExclusion('excluded', h.store).ok).toBe(true);
+    expect(readFileSync(spool, 'utf-8')).toBe(`${allowedLine}\n`);
   });
 
   it('builds a preview from actual configuration, collectors and counts', () => {

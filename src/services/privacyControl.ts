@@ -4,7 +4,9 @@
  * reported without revealing secret material and no audit writes records.
  */
 
-import { existsSync, readFileSync, statSync, writeFileSync } from 'fs';
+import { randomUUID } from 'crypto';
+import { closeSync, existsSync, openSync, readFileSync, readSync, renameSync, unlinkSync, writeFileSync, writeSync } from 'fs';
+import { StringDecoder } from 'string_decoder';
 import type { ServiceContext } from './context.js';
 import type { Store } from '../core/db/store.js';
 import { loadConfig, saveConfig, type AppConfig } from '../core/config/config.js';
@@ -121,30 +123,93 @@ export function isSuppressed(store: Store, path: string | null | undefined, excl
 export function scrubSpoolForConfig(config: AppConfig, store: Store): number {
   const spool = getShellPaths().logPath;
   if (!existsSync(spool)) return 0;
-  try {
-    if (statSync(spool).size > 64 * 1024 * 1024) return 0;
-  } catch {
-    return 0;
-  }
-  try {
-    const lines = readFileSync(spool, 'utf-8').split(/\r?\n/).filter((line) => line.trim() !== '');
-    const kept: string[] = [];
-    for (const line of lines) {
-      let record: { kind?: string; cwd?: string };
-      try { record = JSON.parse(line) as { kind?: string; cwd?: string }; } catch { kept.push(line); continue; }
-      const suppressed = (record.kind === 'command' || record.kind === 'prompt_at')
-        && Boolean(record.cwd)
-        && (isExcludedPath(record.cwd!, config.exclusions) || isOptedOutByConfig(config, record.cwd!));
-      if (!suppressed) kept.push(line);
+  const temp = `${spool}.${randomUUID()}.tmp`;
+  let inputFd: number | null = null;
+  let outputFd: number | null = null;
+  let tempCreated = false;
+  let removed = 0;
+  let pending: string[] = [];
+  let pendingHasContent = false;
+  const decoder = new StringDecoder('utf8');
+  const chunk = Buffer.allocUnsafe(64 * 1024);
+
+  const writeKeptLine = (line: string): void => {
+    const bytes = Buffer.from(`${line}\n`, 'utf-8');
+    let offset = 0;
+    while (offset < bytes.length) {
+      offset += writeSync(outputFd!, bytes, offset, bytes.length - offset);
     }
-    const removed = lines.length - kept.length;
+  };
+
+  const processLine = (line: string): void => {
+    if (line.endsWith('\r')) line = line.slice(0, -1);
+    if (line.trim() === '') return;
+    let record: { kind?: string; cwd?: string };
+    try {
+      record = JSON.parse(line) as { kind?: string; cwd?: string };
+    } catch {
+      writeKeptLine(line);
+      return;
+    }
+    const suppressed = (record.kind === 'command' || record.kind === 'prompt_at')
+      && Boolean(record.cwd)
+      && (isExcludedPath(record.cwd!, config.exclusions) || isOptedOutByConfig(config, record.cwd!));
+    if (suppressed) removed++;
+    else writeKeptLine(line);
+  };
+
+  const appendLinePart = (part: string): void => {
+    if (pendingHasContent || part.trim() !== '') {
+      pending.push(part);
+      pendingHasContent = true;
+    }
+  };
+
+  const processText = (text: string): void => {
+    let start = 0;
+    let newline = text.indexOf('\n', start);
+    while (newline !== -1) {
+      appendLinePart(text.slice(start, newline));
+      if (pendingHasContent) processLine(pending.join(''));
+      pending = [];
+      pendingHasContent = false;
+      start = newline + 1;
+      newline = text.indexOf('\n', start);
+    }
+    appendLinePart(text.slice(start));
+  };
+
+  try {
+    inputFd = openSync(spool, 'r');
+    outputFd = openSync(temp, 'wx', 0o600);
+    tempCreated = true;
+    let bytesRead = readSync(inputFd, chunk, 0, chunk.length, null);
+    while (bytesRead > 0) {
+      processText(decoder.write(chunk.subarray(0, bytesRead)));
+      bytesRead = readSync(inputFd, chunk, 0, chunk.length, null);
+    }
+    processText(decoder.end());
+    if (pendingHasContent) processLine(pending.join(''));
+    const inputToClose = inputFd;
+    inputFd = null;
+    closeSync(inputToClose);
+    const outputToClose = outputFd;
+    outputFd = null;
+    closeSync(outputToClose);
     if (removed > 0) {
       store.resetIngestionCheckpointsForFile(spool);
-      writeFileSync(spool, kept.length > 0 ? kept.join('\n') + '\n' : '', 'utf-8');
+      renameSync(temp, spool);
+      tempCreated = false;
+    } else {
+      unlinkSync(temp);
+      tempCreated = false;
     }
     return removed;
-  } catch {
-    return 0;
+  } catch (error) {
+    if (inputFd !== null) closeSync(inputFd);
+    if (outputFd !== null) closeSync(outputFd);
+    if (tempCreated) unlinkSync(temp);
+    throw new Error(`Failed to scrub captured activity spool: ${String(error)}`);
   }
 }
 
