@@ -49,6 +49,15 @@ describe('PowerShell Integration Module', () => {
     expect(code).not.toContain('command = $line');
   });
 
+  it('serializes spool writes against privacy scrubbing', () => {
+    const code = buildModule(join(tempDir, 'captured.jsonl'), join(tempDir, 'paused'));
+    expect(code).toContain('[System.IO.FileMode]::CreateNew');
+    expect(code.split('Add-Content -Path $script:DejavuLogPath').length - 1).toBe(1);
+    expect(code).toContain('& script:DejavuAppend $djStartEntry');
+    expect(code).toContain('& script:DejavuAppend $djEndEntry');
+    expect(code.match(/& script:DejavuAppend \$djEntry/g)).toHaveLength(2);
+  });
+
   it('manages pause and resume state correctly', () => {
     resumeShellTracking();
     expect(isShellTrackingPaused()).toBe(false);
