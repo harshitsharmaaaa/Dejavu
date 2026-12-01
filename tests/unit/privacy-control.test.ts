@@ -1,4 +1,4 @@
-import { writeFileSync } from 'fs';
+import { appendFileSync, mkdirSync, statSync, writeFileSync } from 'fs';
 import { join } from 'path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { createHarness, type TestHarness } from '../support/context.js';
@@ -11,6 +11,7 @@ import { buildHandoff } from '../../src/services/handoff.js';
 import { classifyProject } from '../../src/services/lifecycle.js';
 import { discoverWorktrees } from '../../src/services/worktrees.js';
 import { JsonlEventIngestion } from '../../src/sources/ingestion.js';
+import { getShellPaths } from '../../src/shell/powershell.js';
 import { buildProgram } from '../../src/cli/program.js';
 import type { ProjectMatch } from '../../src/services/projects.js';
 
@@ -45,10 +46,10 @@ describe('v0.4 privacy control center', () => {
 
   it('adds and removes exclusions from configuration', () => {
     const path = join(h.dir, 'config.json');
-    const added = addExclusion('secrets', path);
+    const added = addExclusion('secrets', h.store, path);
     expect(added.ok).toBe(true);
     expect(added.exclusions).toContain('secrets');
-    expect(addExclusion('SECRETS', path).exclusions.filter((item) => item === 'secrets')).toHaveLength(1);
+    expect(addExclusion('SECRETS', h.store, path).exclusions.filter((item) => item === 'secrets')).toHaveLength(1);
     expect(removeExclusion('secrets', path).exclusions).not.toContain('secrets');
     expect(removeExclusion('missing-pattern', path).ok).toBe(false);
   });
@@ -87,6 +88,32 @@ describe('v0.4 privacy control center', () => {
     const result = new JsonlEventIngestion('test_privacy_jsonl').ingest(h.store, spool);
     expect(result.commandsIngested).toBe(1);
     expect(h.store.listCommands().map((row) => String(row.command))).toEqual(['normal command']);
+  });
+
+  it.each(['exclusion', 'project opt-out'] as const)('restarts spool ingestion at a valid boundary after %s scrubs the file', (control) => {
+    const spool = getShellPaths().logPath;
+    mkdirSync(join(h.dir, 'dejavu', 'shell'), { recursive: true });
+    const record = (cwd: string, command: string): string => JSON.stringify({
+      kind: 'command', at: NOW.toISOString(), session: 'scrub-session', command, cwd,
+    });
+    const excludedLine = record('C:/dev/excluded', 'before') + '\n';
+    const allowedLine = record('C:/dev/allowed', 'existing') + '\n';
+    const laterCommand = 'later-' + 'x'.repeat(300);
+    writeFileSync(spool, excludedLine + allowedLine, 'utf-8');
+
+    const ingestion = new JsonlEventIngestion('powershell_jsonl');
+    expect(ingestion.ingest(h.store, spool).commandsIngested).toBe(2);
+    const oldOffset = h.store.getIngestionCheckpoint('powershell_jsonl')?.lastByteOffset;
+    expect(oldOffset).toBe(Buffer.byteLength(excludedLine + allowedLine));
+
+    appendFileSync(spool, record('C:/dev/allowed', laterCommand) + '\n', 'utf-8');
+    if (control === 'exclusion') addExclusion('excluded', h.store);
+    else setProjectOptOut(h.store, 'C:/dev/excluded', true);
+    expect(statSync(spool).size).toBeGreaterThan(oldOffset || 0);
+
+    const result = ingestion.ingest(h.store, spool);
+    expect(result.errors).toBe(0);
+    expect(h.store.listCommands('scrub-session').some((row) => row.command === laterCommand)).toBe(true);
   });
 
   it('builds a preview from actual configuration, collectors and counts', () => {
