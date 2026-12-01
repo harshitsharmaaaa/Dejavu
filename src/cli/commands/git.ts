@@ -118,6 +118,9 @@ export function registerGitCommand(program: Command): void {
           if (options.diverged && !(branch.ahead > 0 && branch.behind > 0)) return false;
           return true;
         });
+        if (!report.trackingAvailable) {
+          console.log('Warning: upstream tracking metadata was unavailable; 0/0 does not prove branches are in sync.');
+        }
         if (filtered.length === 0) {
           console.log('No branches matched. Note: stale does not mean safe to delete.');
           return;

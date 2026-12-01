@@ -48,7 +48,9 @@ export function buildSyncStatus(context: ServiceContext, options: SyncStatusOpti
   const rows = context.db.prepare('SELECT * FROM sync_checkpoints ORDER BY updated_at DESC LIMIT 50').all() as Array<Record<string, unknown>>;
   const sources: SyncSourceStatus[] = rows.map((row) => {
     const lastSuccess = row.last_success_at ? String(row.last_success_at) : null;
-    const freshness = classifyFreshness(lastSuccess || (row.last_attempt_at ? String(row.last_attempt_at) : null), now);
+    // A failed first attempt is not a successful synchronization: freshness
+    // is derived only from last_success_at. Attempts are reported separately.
+    const freshness = classifyFreshness(lastSuccess, now);
     return {
       source: String(row.source),
       status: String(row.status),
@@ -106,14 +108,15 @@ export function buildSyncStatus(context: ServiceContext, options: SyncStatusOpti
       'A partial checkpoint is reported as partial; it is never rendered as a successful sync.',
       'Checkpoint cursors are freshness markers and never skip review or check enrichment.',
       'No credential or token value is displayed by this status report.',
+      'Attempt/success history covers checkpointed sources only; Git and ingestion runs without a checkpoint are not inferred from its absence.',
     ],
   };
 }
 
 export function formatSyncStatus(report: SyncStatusReport): string {
   const lines: string[] = ['DEJAVU SYNC STATUS', `Generated: ${report.generatedAt}`];
-  lines.push('', `Last successful sync: ${report.lastSuccessfulSync || 'never recorded'}`);
-  lines.push(`Last attempted sync:  ${report.lastAttemptedSync || 'never attempted'}`);
+  lines.push('', `Last successful sync (checkpointed sources): ${report.lastSuccessfulSync || 'not recorded for checkpointed sources'}`);
+  lines.push(`Last attempted sync (checkpointed sources):  ${report.lastAttemptedSync || 'no checkpointed attempt recorded'}`);
   lines.push(`Overall:              ${report.partial ? 'PARTIAL / INCOMPLETE' : 'complete or not yet run'}`);
   lines.push('', 'SOURCES');
   if (report.sources.length === 0) lines.push('  No checkpoints recorded.');

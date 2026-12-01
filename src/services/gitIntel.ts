@@ -29,6 +29,8 @@ export interface BranchAnalysis extends GitBranchState {
 export interface BranchReport {
   branches: BranchAnalysis[];
   staleDays: number;
+  /** False when upstream tracking metadata could not be read for any repository. */
+  trackingAvailable: boolean;
   notes: string[];
 }
 
@@ -129,6 +131,7 @@ export async function analyzeBranches(
     : context.db.prepare('SELECT id, full_name, local_path FROM repositories ORDER BY updated_at DESC LIMIT 100').all() as Array<Record<string, unknown>>;
 
   const branches: BranchAnalysis[] = [];
+  let trackingAvailable = repos.length === 0;
   for (const repo of repos) {
     const repoPath = String(repo.local_path);
     if (!existsSync(repoPath)) continue;
@@ -138,9 +141,9 @@ export async function analyzeBranches(
       const unmergedBase = await findMergeBase(intel, list, current);
       const unmerged = unmergedBase ? await intel.unmergedBranches(repoPath, unmergedBase).catch(() => []) : [];
       const unmergedSet = new Set(unmerged);
-      const tracking = new Map(
-        (await intel.listBranchTracking(repoPath).catch(() => [])).map((item) => [item.name, item]),
-      );
+      const trackingRows = await intel.listBranchTracking(repoPath).catch(() => null);
+      if (trackingRows === null) trackingAvailable = false;
+      const tracking = new Map((trackingRows ?? []).map((item) => [item.name, item]));
       for (const branch of list) {
         const pr = context.db.prepare(
           `SELECT number, state FROM pull_requests
@@ -173,8 +176,10 @@ export async function analyzeBranches(
   return {
     branches,
     staleDays,
+    trackingAvailable,
     notes: [
       'Stale means inactive beyond a configurable threshold. It never means safe to delete.',
+      ...(trackingAvailable ? [] : ['Upstream tracking metadata was unavailable; ahead/behind counts are 0/0 and must not be read as verified divergence.']),
       'Unmerged status is determined with `git branch --no-merged` against a detected base ref.',
       'Branch-to-PR associations require an exact source branch match in synchronized data.',
     ],

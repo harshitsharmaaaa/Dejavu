@@ -21,4 +21,4 @@ Handoffs are stored in the `handoffs` table with structured references and a JSO
 
 If several projects match a query, DEJAVU prints the ambiguity instead of selecting one. An empty database produces an explicit empty result.
 
-Privacy: all free text in a snapshot passes through secret redaction. Excluded and opted-out projects never produce a handoff, and a handoff never executes a command or Git operation.
+Privacy: all free text in a snapshot passes through secret redaction. Excluded and opted-out projects never produce a handoff. A fresh handoff may perform **read-only** Git observations (working-tree status, HEAD and remote URL), but it never executes a suggested command or any Git mutation.

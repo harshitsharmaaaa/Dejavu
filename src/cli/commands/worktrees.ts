@@ -14,17 +14,18 @@ export function registerWorktreesCommand(program: Command): void {
             WHERE local_path IS NOT NULL AND local_path NOT LIKE 'remote:%'
             ORDER BY updated_at DESC LIMIT 100`,
         ).all() as Array<{ id: string; full_name: string; local_path: string }>;
+        const notes: string[] = [
+          'No Git operation modifies a repository. Files and diffs are never read.',
+          'Pass --all to include records whose path is missing or prunable.',
+        ];
         for (const repo of repos) {
-          await discoverWorktrees(context, repo.local_path, { now: context.now });
+          const report = await discoverWorktrees(context, repo.local_path, { now: context.now });
+          if (report.availability === 'unavailable') {
+            notes.push(`${repo.full_name}: ${report.reason}`);
+          }
         }
         const worktrees = listWorktrees(context, Boolean(options.all));
-        console.log(formatWorktrees({
-          worktrees,
-          notes: [
-            'No Git operation modifies a repository. Files and diffs are never read.',
-            'Pass --all to include records whose path is missing or prunable.',
-          ],
-        }));
+        console.log(formatWorktrees({ worktrees, notes }));
       });
     });
 }

@@ -119,17 +119,19 @@ export async function discoverWorktrees(
       reason: 'Worktree metadata was read but has no known repository identity.', worktrees: [], notes,
     };
   }
-  const repoPathNormalized = normalizeWorktreePath(repo.localPath);
-  const hasPathMatch = entries.some((entry) => normalizeWorktreePath(entry.path) === repoPathNormalized);
-  if (!hasPathMatch) {
-    notes.push('Main worktree was inferred from Git ordering because no path matched the indexed repository.');
-  }
-  const records = entries.map((entry, index) => {
-    const isMain = normalizeWorktreePath(entry.path) === repoPathNormalized || (!hasPathMatch && index === 0);
-    return toRecord(entry, repo.id, repo.fullName, isMain, now);
-  });
+  // Git lists the main worktree first. A path match to the indexed repository
+  // alone must not relabel a linked checkout that points at that path.
+  const records = entries
+    .map((entry, index) => toRecord(entry, repo.id, repo.fullName, index === 0, now))
+    .filter((record) => {
+      if (isSuppressed(context.store, record.path)) {
+        notes.push(`Worktree ${record.path} is excluded or opted out; it was not persisted.`);
+        return false;
+      }
+      return true;
+    });
 
-  if (options.persist !== false) {
+  if (options.persist !== false && records.length > 0) {
     context.db.transaction(() => {
       for (const record of records) {
         context.store.upsertWorktree({
@@ -138,6 +140,12 @@ export async function discoverWorktrees(
           available: record.available, lastObservedAt: record.lastObservedAt,
         });
       }
+      // Only after successful discovery: previously known worktrees that are
+      // no longer reported become unavailable instead of lingering as active.
+      const placeholders = records.map(() => '?').join(', ');
+      context.db.prepare(
+        `UPDATE worktrees SET available = 0 WHERE repository_id = ? AND id NOT IN (${placeholders})`,
+      ).run(repo.id, ...records.map((record) => record.id));
     })();
   }
   for (const record of records) {
