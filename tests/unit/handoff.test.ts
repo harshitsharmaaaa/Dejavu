@@ -138,6 +138,8 @@ describe('v0.4 contextual handoff', () => {
     expect(report.snapshot?.github.openPullRequests[0].number).toBe(12);
     expect(report.snapshot?.github.reviewsNeedingAttention).toBe(1);
     expect(report.snapshot?.github.checksNeedingAttention).toBe(2);
+    expect(report.snapshot?.continuation.outstanding.map((item) => item.title)).toContain('#12 Add auth flow');
+    expect(report.snapshot?.continuation.outstanding.some((item) => item.title.includes('#99'))).toBe(false);
     expect(report.snapshot?.continuation.nextSteps.join(' ')).toContain('Review feedback');
   });
 

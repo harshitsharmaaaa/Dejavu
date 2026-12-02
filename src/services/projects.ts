@@ -119,13 +119,15 @@ export function buildProjectContext(context: ServiceContext, project: ProjectMat
       .map((row) => ({ hash: row.hash, message: row.message, at: row.committed_at }))
     : [];
 
-  const prRows = db.prepare(
-    `SELECT p.number, p.title, p.state, p.source_branch, p.url,
-            p.created_at, p.merged_at, p.closed_at, p.last_sync_at
-       FROM pull_requests p LEFT JOIN repositories r ON r.id = p.repository_id
-      WHERE r.local_path = ? OR p.source_branch = ?
-      ORDER BY p.updated_at DESC LIMIT 30`,
-  ).all(project.path, branchRow?.branch || '') as Array<Record<string, unknown>>;
+  const prRows = repo
+    ? db.prepare(
+      `SELECT p.number, p.title, p.state, p.source_branch, p.url,
+              p.created_at, p.merged_at, p.closed_at, p.last_sync_at
+         FROM pull_requests p
+        WHERE p.repository_id = ?
+        ORDER BY p.updated_at DESC LIMIT 30`,
+    ).all(repo.id) as Array<Record<string, unknown>>
+    : [];
   const prs = prRows.map((row) => ({
     number: Number(row.number), title: String(row.title), state: String(row.state),
     branch: row.source_branch ? String(row.source_branch) : null,

@@ -3,6 +3,10 @@ import Database from 'better-sqlite3';
 import { runMigrations } from '../../src/core/db/migrations.js';
 import { Store } from '../../src/core/db/store.js';
 import { buildProgram } from '../../src/cli/program.js';
+import { startDashboard } from '../../src/tui/app.js';
+import { mkdirSync, rmSync, writeFileSync } from 'fs';
+import { join } from 'path';
+import { tmpdir } from 'os';
 
 describe('CLI command surface validation', () => {
   let db: InstanceType<typeof Database>;
@@ -88,5 +92,35 @@ describe('CLI command surface validation', () => {
     expect(optionFlags).toContain('--all');
     expect(optionFlags).toContain('--failed-checks');
     expect(optionFlags).toContain('--awaiting-review');
+  });
+
+  it('reports a non-TTY snapshot database failure with a non-zero exit', () => {
+    const tempDir = join(tmpdir(), 'dejavu-nontty-' + Date.now() + '-' + Math.random().toString(36).slice(2));
+    const dataDir = join(tempDir, 'dejavu', 'data');
+    mkdirSync(dataDir, { recursive: true });
+    writeFileSync(join(dataDir, 'dejavu.db'), 'not a sqlite database', 'utf-8');
+    const originalAppData = process.env.APPDATA;
+    process.env.APPDATA = tempDir;
+    process.exitCode = 0;
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    try {
+      startDashboard();
+      expect(process.exitCode).toBe(1);
+      expect(error.mock.calls.flat().join(' ')).toContain('Failed to load');
+      expect(error.mock.calls.flat().join(' ')).toContain('dejavu doctor');
+      expect(log.mock.calls.flat().join(' ')).not.toContain('Projects: 0');
+    } finally {
+      process.exitCode = 0;
+      error.mockRestore();
+      log.mockRestore();
+      if (originalAppData === undefined) delete process.env.APPDATA;
+      else process.env.APPDATA = originalAppData;
+      try {
+        rmSync(tempDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+      } catch {
+        // Temporary database cleanup may be locked briefly by Windows antivirus.
+      }
+    }
   });
 });

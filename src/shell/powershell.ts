@@ -8,6 +8,10 @@ import { loadConfig, saveConfig } from '../core/config/config.js';
 const START_MARKER = '# >>> DEJAVU:START >>>';
 const END_MARKER = '# >>> DEJAVU:END <<<';
 
+function toPowerShellLiteral(value: string): string {
+  return "'" + value.replace(/'/g, "''") + "'";
+}
+
 export interface ShellStatus {
   modulePath: string;
   logPath: string;
@@ -85,9 +89,9 @@ export function buildModule(logPath: string, pausePath: string, configPath: stri
   return [
     '# DEJAVU PowerShell continuous tracking module',
     '# Generated automatically by DEJAVU. Do not edit manually.',
-    '$script:DejavuLogPath = ' + JSON.stringify(logPath),
-    '$script:DejavuPauseFile = ' + JSON.stringify(pausePath),
-    "$script:DejavuConfigPath = '" + configPath.replace(/'/g, "''") + "'",
+    '$script:DejavuLogPath = ' + toPowerShellLiteral(logPath),
+    '$script:DejavuPauseFile = ' + toPowerShellLiteral(pausePath),
+    '$script:DejavuConfigPath = ' + toPowerShellLiteral(configPath),
     `function script:DejavuRecoverSpoolLock {`,
     `  param([string]$LockPath)`,
     `  $stream = $null`,
@@ -125,7 +129,7 @@ export function buildModule(logPath: string, pausePath: string, configPath: stri
     '      & script:DejavuPrivacyRefresh',
     '      if ((Test-Path -LiteralPath $script:DejavuPauseFile) -or (& script:DejavuIsSuppressed $Cwd)) { return }',
     '    }',
-    '    Add-Content -Path $script:DejavuLogPath -Value $Entry -ErrorAction Stop',
+    '    Add-Content -LiteralPath $script:DejavuLogPath -Value $Entry -ErrorAction Stop',
     '  } finally {',
     '    try { [System.IO.File]::Delete($lockPath) } finally { $lock.Dispose() }',
     '  }',
@@ -143,7 +147,7 @@ export function buildModule(logPath: string, pausePath: string, configPath: stri
     '  } | ConvertTo-Json -Compress',
     '  try {',
     '    $logDir = [System.IO.Path]::GetDirectoryName($script:DejavuLogPath)',
-    '    if (-not (Test-Path $logDir)) { [System.IO.Directory]::CreateDirectory($logDir) | Out-Null }',
+    '    if (-not (Test-Path -LiteralPath $logDir)) { [System.IO.Directory]::CreateDirectory($logDir) | Out-Null }',
     '    & script:DejavuAppend $djStartEntry "session_start" $null',
     '  } catch {}',
     // Redact at capture time: secrets must never reach the on-disk spool.
@@ -200,7 +204,7 @@ export function buildModule(logPath: string, pausePath: string, configPath: stri
     `}`,
     '  $script:DejavuPreviousPrompt = $function:prompt',
     '  function global:prompt {',
-    '    if (-not (Test-Path $script:DejavuPauseFile)) {',
+    '    if (-not (Test-Path -LiteralPath $script:DejavuPauseFile)) {',
     '      & script:DejavuPrivacyRefresh',
     '      $djSuccess = $?',
     '      $djExit = $LASTEXITCODE',
@@ -226,7 +230,7 @@ export function buildModule(logPath: string, pausePath: string, configPath: stri
     '  if (Get-Command Set-PSReadLineOption -ErrorAction SilentlyContinue) {',
     '    Set-PSReadLineOption -AddToHistoryHandler {',
     '      param($line)',
-    '      if (Test-Path $script:DejavuPauseFile) { return $true }',
+    '      if (Test-Path -LiteralPath $script:DejavuPauseFile) { return $true }',
     '      & script:DejavuPrivacyRefresh',
     '      $djCwd = (Get-Location).Path',
     '      if (-not (& script:DejavuIsSuppressed $djCwd)) {',
@@ -276,7 +280,7 @@ function patchProfile(path: string, modulePath: string): boolean {
     '',
     START_MARKER,
     '# Managed by DEJAVU. Remove with `dejavu shell disable`.',
-    'if (Test-Path ' + JSON.stringify(modulePath) + ') { Import-Module ' + JSON.stringify(modulePath) + ' -Force -ErrorAction SilentlyContinue }',
+    'if (Test-Path -LiteralPath ' + toPowerShellLiteral(modulePath) + ') { Import-Module -Name ' + toPowerShellLiteral(modulePath) + ' -Force -ErrorAction SilentlyContinue }',
     END_MARKER,
     '',
   ].join('\n');

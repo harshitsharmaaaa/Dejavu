@@ -31,4 +31,15 @@ describe('discoverGitRepos', () => {
     const results = discoverGitRepos(root);
     expect(results.map((item) => item.path)).toEqual([mainRepo]);
   });
+
+  it('skips suppressed repositories by full path', () => {
+    const root = join(tmpdir(), `dejavu-discovery-${Date.now()}-${Math.random().toString(36).slice(2)}`);
+    tempDirs.push(root);
+    const repo = join(root, 'secret-repo');
+    mkdirSync(join(repo, '.git'), { recursive: true });
+    writeFileSync(join(repo, 'README.md'), 'secret');
+
+    const results = discoverGitRepos(root, [], 4, (path) => path.toLowerCase() === repo.toLowerCase());
+    expect(results).toEqual([]);
+  });
 });
