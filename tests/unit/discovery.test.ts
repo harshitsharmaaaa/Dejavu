@@ -19,6 +19,19 @@ describe('discoverGitRepos', () => {
     expect(results).toEqual([]);
   });
 
+  it('does not discover linked worktrees with gitdir pointer files', () => {
+    const root = join(tmpdir(), `dejavu-worktree-discovery-${Date.now()}-${Math.random().toString(36).slice(2)}`);
+    tempDirs.push(root);
+    const mainRepo = join(root, 'alpha');
+    const linkedWorktree = join(root, 'alpha-wt');
+    mkdirSync(join(mainRepo, '.git'), { recursive: true });
+    mkdirSync(linkedWorktree, { recursive: true });
+    writeFileSync(join(linkedWorktree, '.git'), 'gitdir: C:/dev/alpha/.git/worktrees/alpha-wt', 'utf-8');
+
+    const results = discoverGitRepos(root);
+    expect(results.map((item) => item.path)).toEqual([mainRepo]);
+  });
+
   it('skips suppressed repositories by full path', () => {
     const root = join(tmpdir(), `dejavu-discovery-${Date.now()}-${Math.random().toString(36).slice(2)}`);
     tempDirs.push(root);

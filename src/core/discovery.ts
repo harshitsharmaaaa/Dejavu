@@ -19,6 +19,12 @@ export function isExcludedName(name: string, exclusions: string[]): boolean {
   return name.startsWith('.') && name !== '.git';
 }
 
+function hasPrimaryGitMetadata(path: string): boolean {
+  const gitPath = join(path, '.git');
+  if (!existsSync(gitPath)) return false;
+  return safeStat(gitPath)?.isDirectory() === true;
+}
+
 export function discoverGitRepos(
   root: string,
   exclusions: string[] = [],
@@ -30,7 +36,7 @@ export function discoverGitRepos(
 
   // A scan root may itself be a repository. Include it instead of only
   // examining its children.
-  if (existsSync(join(root, '.git')) && !shouldSuppress?.(root)) {
+  if (hasPrimaryGitMetadata(root) && !shouldSuppress?.(root)) {
     results.push({ path: root, name: root.split(/[\\/]/).filter(Boolean).pop() || root, repositoryFullName: 'local/' + root });
   }
 
@@ -47,7 +53,7 @@ export function discoverGitRepos(
       const child = join(current.path, entry);
       if (shouldSuppress?.(child)) continue;
 
-      if (existsSync(join(child, '.git'))) {
+      if (hasPrimaryGitMetadata(child)) {
         results.push({ path: child, name: entry, repositoryFullName: 'local/' + entry });
         continue;
       }
