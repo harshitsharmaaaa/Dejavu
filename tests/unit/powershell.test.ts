@@ -42,6 +42,8 @@ describe('PowerShell Integration Module', () => {
     expect(code).toContain('Set-PSReadLineOption -AddToHistoryHandler');
     expect(code).toContain('$script:DejavuPreviousPrompt');
     expect(code).toContain('PowerShell.Exiting');
+    expect(code).toContain(String.raw`$Path.Replace('\','/')`);
+    expect(code).not.toContain("$Path.Replace('','/')");
   });
 
   it('redacts secrets before writing command text to the spool', () => {
