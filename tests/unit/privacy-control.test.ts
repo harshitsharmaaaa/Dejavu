@@ -122,6 +122,7 @@ describe('v0.4 privacy control center', () => {
     appendFileSync(spool, record('C:/dev/allowed', laterCommand) + '\n', 'utf-8');
     if (control === 'exclusion') addExclusion('excluded', h.store);
     else setProjectOptOut(h.store, 'C:/dev/excluded', true);
+    expect(h.store.getIngestionCheckpoint('powershell_jsonl')?.lastByteOffset).toBe(0);
     expect(statSync(spool).size).toBeGreaterThan(oldOffset || 0);
 
     const result = ingestion.ingest(h.store, spool);
