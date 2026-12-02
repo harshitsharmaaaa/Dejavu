@@ -309,9 +309,7 @@ export async function buildHandoff(context: ServiceContext, query: string | unde
       // Never compare null repository names: an item without a repository is
       // not evidence that it belongs to this project.
       if (!item.repository || !matchedRepository) return false;
-      // PR numbers are scoped to a repository; a number-only match across
-      // repositories can import another project's failed checks.
-      return false;
+      return item.repository === matchedRepository;
     })
     .slice(0, 30)
     .map((item: AttentionItem) => ({
