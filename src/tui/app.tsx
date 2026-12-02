@@ -508,6 +508,12 @@ export function startDashboard(): void {
     console.log('DEJAVU dashboard requires an interactive terminal.');
     console.log('Run `dejavu` from Windows Terminal or an interactive PowerShell session.');
     console.log('');
+    if (snapshot.health.database === 'error') {
+      console.error('Failed to load the DEJAVU database snapshot.');
+      console.error('Run `dejavu doctor` or inspect database diagnostics before retrying.');
+      process.exitCode = 1;
+      return;
+    }
     console.log(`Projects: ${snapshot.counts.projects}  Commits: ${snapshot.counts.commits}  PRs: ${snapshot.counts.prs}`);
     console.log(`Events: ${snapshot.counts.events}  Commands: ${snapshot.counts.commands}`);
     return;
