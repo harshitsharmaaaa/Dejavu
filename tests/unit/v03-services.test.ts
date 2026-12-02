@@ -218,6 +218,28 @@ describe('v0.3 shared intelligence services', () => {
     expect(context.prs.length).toBe(1);
   });
 
+  it('does not associate PRs or attention across repositories sharing a branch', () => {
+    seed();
+    const betaRepoId = h.store.upsertRepository('C:/dev/beta', 'other/beta', 'https://github.com/other/beta', 'feature/auth');
+    h.store.upsertBranchObservation(betaRepoId, 'feature/auth', h.context.now.toISOString());
+    h.store.upsertPullRequest({
+      repositoryId: betaRepoId, repositoryFullName: 'other/beta', number: 99, title: 'Beta Secret PR',
+      state: 'open', author: 'dev', sourceBranch: 'feature/auth', targetBranch: 'main',
+      url: 'https://github.com/other/beta/pull/99', createdAt: h.context.now.toISOString(),
+      updatedAt: h.context.now.toISOString(), mergedAt: null, closedAt: null,
+      reviewDecision: 'CHANGES_REQUESTED', failedChecks: 3, pendingChecks: 0,
+    });
+
+    const alpha = resolveProject(h.context, 'alpha').selected!;
+    const projectContext = buildProjectContext(h.context, alpha);
+    expect(projectContext.prs.map((pr) => pr.number)).toEqual([12]);
+
+    const recall = buildRecall(h.context, 'alpha', { collectFresh: false });
+    expect(recall.outstanding.some((item) => item.prNumber === 99)).toBe(false);
+    const openPr = recall.resume.actions.find((action) => action.kind === 'open-pr');
+    expect(openPr?.value).toBe('https://github.com/acme/alpha/pull/12');
+  });
+
   it('dates project PR milestones from the corresponding PR lifecycle event', () => {
     const projectId = h.store.upsertProject('C:/dev/history', 'history', 'scan');
     const activityAt = '2026-11-29T11:00:00.000Z';
