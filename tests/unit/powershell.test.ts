@@ -34,8 +34,10 @@ describe('PowerShell Integration Module', () => {
     const pausePath = join(tempDir, 'paused');
     const code = buildModule(logPath, pausePath);
 
-    expect(code).toContain('$script:DejavuLogPath = ' + JSON.stringify(logPath));
-    expect(code).toContain('$script:DejavuPauseFile = ' + JSON.stringify(pausePath));
+    expect(code).toContain("$script:DejavuLogPath = '" + logPath.replace(/'/g, "''") + "'");
+    expect(code).toContain("$script:DejavuPauseFile = '" + pausePath.replace(/'/g, "''") + "'");
+    expect(code).toContain('Add-Content -LiteralPath $script:DejavuLogPath');
+    expect(code).not.toContain('Add-Content -Path $script:DejavuLogPath');
     expect(code).toContain('$script:DejavuSessionId = "$PID-"');
     expect(code).toContain('Set-PSReadLineOption -AddToHistoryHandler');
     expect(code).toContain('$script:DejavuPreviousPrompt');
@@ -54,7 +56,7 @@ describe('PowerShell Integration Module', () => {
     const code = buildModule(join(tempDir, 'captured.jsonl'), join(tempDir, 'paused'));
     expect(code).toContain('[System.IO.FileMode]::CreateNew');
     expect(code).toContain('DejavuRecoverSpoolLock');
-    expect(code.split('Add-Content -Path $script:DejavuLogPath').length - 1).toBe(1);
+    expect(code.split('Add-Content -LiteralPath $script:DejavuLogPath').length - 1).toBe(1);
     expect(code).toContain('& script:DejavuAppend $djStartEntry "session_start" $null');
     expect(code).toContain('& script:DejavuAppend $djEndEntry "session_end" $null');
     expect(code).toContain('& script:DejavuAppend $djEntry "command" $djCwd');
@@ -62,10 +64,11 @@ describe('PowerShell Integration Module', () => {
   });
 
   it('refreshes exclusions after acquiring the spool lock', () => {
-    const logPath = join(tempDir, 'captured.jsonl');
-    const configPath = join(tempDir, 'config.json');
-    const modulePath = join(tempDir, 'DejavuShell.psm1');
+    const logPath = join(tempDir, 'proj[v1]', 'foo$bar', 'captured.jsonl');
+    const configPath = join(tempDir, 'proj[v1]', 'foo$bar', 'config.json');
+    const modulePath = join(tempDir, 'proj[v1]', 'foo$bar', 'DejavuShell.psm1');
     const runnerPath = join(tempDir, 'validate.ps1');
+    mkdirSync(join(tempDir, 'proj[v1]', 'foo$bar'), { recursive: true });
     writeFileSync(configPath, JSON.stringify({ exclusions: [] }), 'utf-8');
     writeFileSync(modulePath, buildModule(logPath, join(tempDir, 'paused'), configPath), 'utf-8');
     const quote = (value: string): string => `'${value.replace(/'/g, "''")}'`;
