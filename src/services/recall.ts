@@ -134,8 +134,7 @@ export function buildRecall(context: ServiceContext, query: string | undefined, 
   const attention = buildAttention(context, { now: options.now || context.now });
   const outstanding = attention.items.filter((item) =>
     item.projectName === project.name ||
-    item.repository === data.identity.repository ||
-    (item.repository && data.prs.some((pr) => pr.url && item.prNumber === pr.number)),
+    (item.repository !== null && item.repository === data.identity.repository),
   ).slice(0, 30);
 
   const prUrl = data.prs.find((pr) => pr.url)?.url ?? null;
