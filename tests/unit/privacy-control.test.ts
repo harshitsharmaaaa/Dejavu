@@ -137,6 +137,7 @@ describe('v0.4 privacy control center', () => {
     });
     const excludedLine = record('C:/dev/excluded', 'secret activity');
     const allowedLine = record('C:/dev/allowed', 'safe activity');
+    const malformedLine = '{"kind":"command","cwd":"C:/dev/allowed"';
     const descriptor = openSync(spool, 'w');
     const blankChunk = Buffer.alloc(1024 * 1024, 0x20);
     const writeAll = (data: Buffer): void => {
@@ -146,14 +147,14 @@ describe('v0.4 privacy control center', () => {
     try {
       writeAll(Buffer.from(`${excludedLine}\n`, 'utf-8'));
       for (let index = 0; index < 65; index++) writeAll(blankChunk);
-      writeAll(Buffer.from(`\n${allowedLine}\n`, 'utf-8'));
+      writeAll(Buffer.from(`\n${malformedLine}\n${allowedLine}\n`, 'utf-8'));
     } finally {
       closeSync(descriptor);
     }
 
     expect(statSync(spool).size).toBeGreaterThan(64 * 1024 * 1024);
     expect(addExclusion('excluded', h.store).ok).toBe(true);
-    expect(readFileSync(spool, 'utf-8')).toBe(`${allowedLine}\n`);
+    expect(readFileSync(spool, 'utf-8')).toBe(`${malformedLine}\n${allowedLine}\n`);
   });
 
   it('builds a preview from actual configuration, collectors and counts', () => {
