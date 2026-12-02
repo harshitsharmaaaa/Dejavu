@@ -13,6 +13,7 @@ import {
 } from '../../src/tui/lib/filters.js';
 import { emptySnapshot } from '../../src/tui/data/queries.js';
 import type { ProjectRecord, PullRequestRecord } from '../../src/tui/types.js';
+import { buildDetail } from '../../src/tui/app.js';
 
 function pr(partial: Partial<PullRequestRecord> = {}): PullRequestRecord {
   return {
@@ -35,6 +36,28 @@ function project(partial: Partial<ProjectRecord> = {}): ProjectRecord {
 }
 
 describe('TUI filtering and data honesty', () => {
+  it('opens detail for the exact visible, tabbed, filtered and sorted row', () => {
+    const snapshot = {
+      ...emptySnapshot(),
+      projects: [
+        project({ id: 'p1', name: 'alpha', commitCount: 1 }),
+        project({ id: 'p2', name: 'beta', commitCount: 2 }),
+      ],
+      prs: [
+        pr({ id: 'pr:1', number: 1, title: 'Alpha PR', state: 'open', repositoryName: 'acme/alpha' }),
+        pr({ id: 'pr:2', number: 2, title: 'Beta PR', state: 'open', repositoryName: 'other/beta' }),
+      ],
+      sessions: [
+        { id: 'sess-alpha', shell: 'powershell', startedAt: '2026-01-01T00:00:00.000Z', endedAt: null, commandCount: 1, isActive: true },
+        { id: 'sess-beta', shell: 'pwsh', startedAt: '2026-01-01T00:00:00.000Z', endedAt: null, commandCount: 1, isActive: true },
+      ],
+      timeline: [],
+    };
+
+    expect(buildDetail('projects', 0, snapshot as never, [], { query: 'beta' })?.title).toBe('beta');
+    expect(buildDetail('prs', 0, snapshot as never, [], { sortIndex: 2 })?.title).toContain('#2 Beta PR');
+    expect(buildDetail('sessions', 0, snapshot as never, [], { query: 'beta' })?.title).toBe('sess-beta');
+  });
   it('detects generated test fixtures without touching genuine paths', () => {
     expect(isFixturePath('C:\\Temp\\dejavu-init-test-123\\repo1')).toBe(true);
     expect(isFixturePath('C:\\Users\\dev\\dejavu-test\\repo2')).toBe(true);

@@ -23,6 +23,7 @@ import {
   itemCountForView,
   projectItems,
   reviewStatus,
+  sortPullRequests,
 } from './lib/filters.js';
 import { localTime, relativeTime, truncate } from './lib/search.js';
 import { AppShell } from './layout/AppShell.js';
@@ -72,14 +73,20 @@ function attentionDetail(item: AttentionItem): DetailSection[] {
   ];
 }
 
-function buildDetail(
+export function buildDetail(
   view: ViewId,
   cursor: number,
   data: DashboardSnapshot,
   results: SearchResult[],
+  options: { filterIndex?: number; gitTab?: number; sortIndex?: number; query?: string } = {},
 ): DetailData | null {
+  const filterIndex = options.filterIndex ?? 0;
+  const gitTab = options.gitTab ?? 0;
+  const sortIndex = options.sortIndex ?? 0;
+  const query = options.query ?? '';
+
   if (view === 'projects') {
-    const items = data.projects;
+    const items = filterProjects(projectItems(data, filterIndex), query);
     const project = items[cursor];
     if (!project) return null;
     const sections: DetailSection[] = [
@@ -100,7 +107,38 @@ function buildDetail(
   }
 
   if (view === 'git') {
-    const commit = data.commits[cursor];
+    const items = gitItems(data, gitTab, query);
+    const item = items[cursor];
+    if (gitTab === 1) {
+      const branch = item as BranchRecord | undefined;
+      if (!branch) return null;
+      return {
+        title: branch.branch,
+        subtitle: 'Branch observation',
+        sections: [
+          { label: 'Repository', value: branch.repositoryName },
+          { label: 'Current', value: branch.isCurrent ? 'yes' : 'no', tone: branch.isCurrent ? 'good' : 'muted' },
+          { label: 'First seen', value: relativeTime(branch.firstSeenAt) },
+          { label: 'Last seen', value: relativeTime(branch.lastSeenAt) },
+        ],
+      };
+    }
+    if (gitTab === 2) {
+      const repo = item as RepositoryRecord | undefined;
+      if (!repo) return null;
+      return {
+        title: repo.fullName,
+        subtitle: 'Indexed repository',
+        sections: [
+          { label: 'Local path', value: repo.localPath },
+          { label: 'Remote URL', value: repo.remoteUrl || 'not available', tone: repo.remoteUrl ? 'default' : 'muted' },
+          { label: 'Default branch', value: repo.defaultBranch || 'unknown' },
+          { label: 'Commits', value: repo.commitCount > 0 ? String(repo.commitCount) : 'none indexed', tone: repo.commitCount > 0 ? 'good' : 'warn' },
+          { label: 'Branches', value: String(repo.branchCount) },
+        ],
+      };
+    }
+    const commit = item as CommitRecord | undefined;
     if (commit) {
       return {
         title: 'Commit ' + commit.hash.slice(0, 10),
@@ -114,38 +152,14 @@ function buildDetail(
         lines: [commit.message],
       };
     }
-    const branch = data.branches[cursor] as BranchRecord | undefined;
-    if (branch) {
-      return {
-        title: branch.branch,
-        subtitle: 'Branch observation',
-        sections: [
-          { label: 'Repository', value: branch.repositoryName },
-          { label: 'Current', value: branch.isCurrent ? 'yes' : 'no', tone: branch.isCurrent ? 'good' : 'muted' },
-          { label: 'First seen', value: relativeTime(branch.firstSeenAt) },
-          { label: 'Last seen', value: relativeTime(branch.lastSeenAt) },
-        ],
-      };
-    }
-    const repo = data.repositories[cursor] as RepositoryRecord | undefined;
-    if (repo) {
-      return {
-        title: repo.fullName,
-        subtitle: 'Indexed repository',
-        sections: [
-          { label: 'Local path', value: repo.localPath },
-          { label: 'Remote URL', value: repo.remoteUrl || 'not available', tone: repo.remoteUrl ? 'default' : 'muted' },
-          { label: 'Default branch', value: repo.defaultBranch || 'unknown' },
-          { label: 'Commits', value: repo.commitCount > 0 ? String(repo.commitCount) : 'none indexed', tone: repo.commitCount > 0 ? 'good' : 'warn' },
-          { label: 'Branches', value: String(repo.branchCount) },
-        ],
-      };
-    }
     return null;
   }
 
   if (view === 'prs') {
-    const pr = data.prs[cursor] as PullRequestRecord | undefined;
+    const sortKey = (['updated', 'repository', 'number', 'status'] as const)[sortIndex] ?? 'updated';
+    const filter = PR_FILTERS[filterIndex] ?? 'all';
+    const items = sortPullRequests(filterPullRequests(data.prs, filter, query), sortKey);
+    const pr = items[cursor] as PullRequestRecord | undefined;
     if (!pr) return null;
     const ci = checkStatus(pr);
     const review = reviewStatus(pr);
@@ -167,7 +181,8 @@ function buildDetail(
   }
 
   if (view === 'timeline') {
-    const event = data.events[cursor] as EventRecord | undefined;
+    const filter = TIMELINE_FILTERS[filterIndex] ?? 'all';
+    const event = filterEvents(data.events, filter, query)[cursor] as EventRecord | undefined;
     if (!event) return null;
     return {
       title: event.type.replace(/_/g, ' '),
@@ -187,7 +202,10 @@ function buildDetail(
   }
 
   if (view === 'sessions') {
-    const session = data.sessions[cursor] as SessionRecord | undefined;
+    const sessions = query
+      ? data.sessions.filter((session) => session.id.toLowerCase().includes(query.toLowerCase()) || session.shell.toLowerCase().includes(query.toLowerCase()))
+      : data.sessions;
+    const session = sessions[cursor] as SessionRecord | undefined;
     if (!session) return null;
     const lines = data.commands
       .filter((command) => command.sessionId === session.id)
@@ -313,8 +331,13 @@ export function Dashboard(): React.JSX.Element {
   }, [cursor, nav.cursor]);
 
   const detail = useMemo(
-    () => nav.overlay === 'detail' ? buildDetail(nav.view, cursor, data, results) : null,
-    [nav.overlay, nav.view, cursor, data, results],
+    () => nav.overlay === 'detail' ? buildDetail(nav.view, cursor, data, results, {
+      filterIndex: nav.filterIndex,
+      gitTab: nav.gitTab,
+      sortIndex: nav.sortIndex,
+      query: nav.query,
+    }) : null,
+    [nav.overlay, nav.view, cursor, data, results, nav.filterIndex, nav.gitTab, nav.sortIndex, nav.query],
   );
 
   const refresh = useCallback(() => setRefreshToken((token) => token + 1), []);
