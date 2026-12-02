@@ -16,6 +16,7 @@ import { syncGitHub } from '../../github/sync.js';
 import { enableShellIntegration, getShellStatus } from '../../shell/powershell.js';
 import { JsonlEventIngestion } from '../../sources/ingestion.js';
 import { startDashboard } from '../../tui/app.js';
+import { isSuppressed } from '../../services/privacyControl.js';
 
 export interface InitOptions {
   nonInteractive?: boolean;
@@ -140,7 +141,7 @@ export async function runInit(options: InitOptions = {}): Promise<{ gitRepositor
   if (env.gitAvailable) {
     for (const root of scanRoots) {
       console.log(`  Scanning root: ${root}`);
-      for (const repo of discoverGitRepos(root, config.exclusions)) {
+      for (const repo of discoverGitRepos(root, config.exclusions, 4, (path) => isSuppressed(store, path, config.exclusions))) {
         if (!projects.has(repo.path)) {
           projects.set(repo.path, { path: repo.path, name: repo.name });
         }
@@ -161,6 +162,7 @@ export async function runInit(options: InitOptions = {}): Promise<{ gitRepositor
 
   if (env.gitAvailable) {
     for (const project of projects.values()) {
+      if (isSuppressed(store, project.path, config.exclusions)) continue;
       let repositoryHadErrors = false;
       try {
         const projectId = store.upsertProject(project.path, project.name, 'scan');

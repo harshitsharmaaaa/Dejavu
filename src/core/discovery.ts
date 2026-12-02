@@ -23,13 +23,14 @@ export function discoverGitRepos(
   root: string,
   exclusions: string[] = [],
   maxDepth = 4,
+  shouldSuppress?: (path: string) => boolean,
 ): DiscoveredProject[] {
   const results: DiscoveredProject[] = [];
   if (!existsSync(root)) return results;
 
   // A scan root may itself be a repository. Include it instead of only
   // examining its children.
-  if (existsSync(join(root, '.git'))) {
+  if (existsSync(join(root, '.git')) && !shouldSuppress?.(root)) {
     results.push({ path: root, name: root.split(/[\\/]/).filter(Boolean).pop() || root, repositoryFullName: 'local/' + root });
   }
 
@@ -44,6 +45,7 @@ export function discoverGitRepos(
     for (const entry of safeReaddir(current.path)) {
       if (isExcludedName(entry, exclusions)) continue;
       const child = join(current.path, entry);
+      if (shouldSuppress?.(child)) continue;
 
       if (existsSync(join(child, '.git'))) {
         results.push({ path: child, name: entry, repositoryFullName: 'local/' + entry });

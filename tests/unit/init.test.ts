@@ -86,4 +86,27 @@ describe('dejavu init onboarding and re-initialization', () => {
     expect(output.join('\n')).toContain('Repositories indexed: 0');
     expect(output.join('\n')).toContain('DEJAVU INITIALIZATION COMPLETE WITH WARNINGS');
   }, 20000);
+
+  it('does not persist projects opted out or excluded by full path', async () => {
+    const config = structuredClone(defaultConfig);
+    config.optedOutProjects = [fakeRepoDir];
+    config.exclusions = [fakeRepoDir];
+    saveConfig(config);
+
+    await runInit({
+      nonInteractive: true,
+      scanRoot: [tempDir],
+      skipGithub: true,
+      skipShell: true,
+      skipHistory: true,
+    });
+
+    const db = new Database(getDatabasePath(), { readonly: true });
+    try {
+      const count = db.prepare('SELECT COUNT(*) AS count FROM projects').get() as { count: number };
+      expect(count.count).toBe(0);
+    } finally {
+      db.close();
+    }
+  }, 20000);
 });
