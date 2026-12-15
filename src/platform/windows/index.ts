@@ -6,8 +6,7 @@
  * adapter only exposes it through the cross-platform contract.
  */
 
-import { existsSync } from 'fs';
-import { getDefaultScanRootCandidates } from '../../core/paths/paths.js';
+import { getExistingScanRoots } from '../../core/paths/paths.js';
 import { PowerShellHistoryCollector } from '../../sources/history.js';
 import type { HistoryCollector } from '../../sources/types.js';
 import {
@@ -117,7 +116,7 @@ export function createWindowsAdapter(): PlatformAdapter {
       return [new PowerShellHistoryCollector()];
     },
     getDefaultScanRoots(): string[] {
-      return getDefaultScanRootCandidates('win32').filter((candidate) => existsSync(candidate));
+      return getExistingScanRoots('win32');
     },
   };
 }

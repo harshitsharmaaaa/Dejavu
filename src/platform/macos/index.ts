@@ -1,8 +1,7 @@
 /** macOS platform adapter (Apple Silicon + Intel). */
 
-import { existsSync } from 'fs';
 import { basename } from 'path';
-import { getDefaultScanRootCandidates } from '../../core/paths/paths.js';
+import { getExistingScanRoots } from '../../core/paths/paths.js';
 import {
   BashHistoryCollector,
   FishHistoryCollector,
@@ -121,7 +120,7 @@ export function createMacOsAdapter(): PlatformAdapter {
       ];
     },
     getDefaultScanRoots(): string[] {
-      return getDefaultScanRootCandidates('darwin').filter((candidate) => existsSync(candidate));
+      return getExistingScanRoots('darwin');
     },
   };
 }

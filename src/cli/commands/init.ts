@@ -6,6 +6,7 @@ import { Store } from '../../core/db/store.js';
 import { detectEnvironment } from '../../core/env/detect.js';
 import { redactSecrets } from '../../core/secrets/redaction.js';
 import { getDefaultScanRoots, loadConfig, saveConfig } from '../../core/config/config.js';
+import { dedupeScanRootsByFilesystemIdentity } from '../../core/paths/paths.js';
 import { gitHubSlugFromRemoteUrl } from '../../core/repositories/remote.js';
 import { discoverGitRepos } from '../../core/discovery.js';
 import { historyCommandId } from '../../sources/history.js';
@@ -83,6 +84,9 @@ export async function runInit(options: InitOptions = {}): Promise<{ gitRepositor
   if (scanRoots.length === 0) {
     scanRoots = getDefaultScanRoots();
   }
+  // Alternate spellings of one directory (for example ~/Projects and
+  // ~/projects on a case-insensitive volume) must not be scanned twice.
+  scanRoots = dedupeScanRootsByFilesystemIdentity(scanRoots);
 
   if (isInteractive) {
     console.log('\n[STEP 2/10] Configuration & Permissions:');

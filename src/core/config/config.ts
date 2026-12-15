@@ -1,6 +1,6 @@
-import { existsSync, readFileSync, writeFileSync, mkdirSync } from 'fs';
+import { readFileSync, writeFileSync, mkdirSync } from 'fs';
 import { dirname } from 'path';
-import { getConfigPath, getDefaultScanRootCandidates } from '../paths/paths.js';
+import { getConfigPath, getExistingScanRoots } from '../paths/paths.js';
 
 export interface AppConfig {
   scanRoots: string[];
@@ -75,7 +75,7 @@ export function saveConfig(config: AppConfig, path: string = getConfigPath()): v
 }
 
 export function getDefaultScanRoots(): string[] {
-  return getDefaultScanRootCandidates(process.platform).filter((candidate) => existsSync(candidate));
+  return getExistingScanRoots(process.platform);
 }
 
 export const CONFIG_ALLOW_LIST: Record<string, { type: 'boolean' | 'number' | 'string' | 'list'; description: string }> = {

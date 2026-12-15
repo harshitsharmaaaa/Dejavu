@@ -5,6 +5,26 @@ import type { PullRequest } from '../../github/types.js';
 import type { RawCommandEvent } from '../../sources/types.js';
 import { gitHubSlugFromRemoteUrl } from '../repositories/remote.js';
 
+/**
+ * Path identity normalization for project/repository matching.
+ *
+ * Windows filesystems are case-insensitive, so both stored and queried paths
+ * are lowercased. Case-sensitive filesystems (including macOS volumes that are
+ * case-sensitive) must preserve case: `~/Projects/demo` and `~/projects/demo`
+ * are different repositories and must never share activity.
+ */
+function normalizeIdentityPath(value: string): string {
+  const forward = value.replace(/\\/g, '/');
+  return process.platform === 'win32' ? forward.toLowerCase() : forward;
+}
+
+/** SQL mirror of {@link normalizeIdentityPath} for a stored path column. */
+function identityPathSql(column: string): string {
+  return process.platform === 'win32'
+    ? `lower(replace(${column}, '\\', '/'))`
+    : `replace(${column}, '\\', '/')`;
+}
+
 /** Tables cleared by `purge` with no date window (child rows before parents). */
 export const PURGE_TABLES = [
   'terminal_commands',
@@ -121,13 +141,14 @@ export class Store {
   }
 
   private pathCandidates<T extends { path: string }>(table: 'projects' | 'repositories', filePathOrDir: string): T[] {
-    const normalized = filePathOrDir.replace(/\\/g, '/').toLowerCase();
+    const normalized = normalizeIdentityPath(filePathOrDir);
     const column = table === 'projects' ? 'path' : 'local_path';
+    const normalizedColumn = identityPathSql(column);
     // Select stored ANCESTORS of the input (not descendants). substr-based
     // comparison avoids LIKE wildcards in paths that contain % or _.
     return this.db.prepare(
       `SELECT * FROM (
-         SELECT *, lower(replace(${column}, '\\', '/')) AS normalized_path FROM ${table}
+         SELECT *, ${normalizedColumn} AS normalized_path FROM ${table}
        )
         WHERE normalized_path = ?
            OR (substr(?, 1, length(normalized_path)) = normalized_path
@@ -137,13 +158,13 @@ export class Store {
   }
 
   findProjectForPath(filePathOrDir: string): { id: string; path: string; name: string } | null {
-    const normalized = filePathOrDir.replace(/\\/g, '/').toLowerCase();
+    const normalized = normalizeIdentityPath(filePathOrDir);
     const projects = this.pathCandidates<{ id: string; path: string; name: string }>('projects', filePathOrDir);
     let bestMatch: { id: string; path: string; name: string } | null = null;
     let longestPathLen = -1;
 
     for (const proj of projects) {
-      const projPath = proj.path.replace(/\\/g, '/').toLowerCase();
+      const projPath = normalizeIdentityPath(proj.path);
       if (normalized === projPath || normalized.startsWith(projPath + '/')) {
         if (projPath.length > longestPathLen) {
           longestPathLen = projPath.length;
@@ -155,11 +176,12 @@ export class Store {
   }
 
   findRepositoryForPath(filePathOrDir: string): { id: string; fullName: string; localPath: string; remoteUrl: string | null } | null {
-    const normalized = filePathOrDir.replace(/\\/g, '/').toLowerCase();
+    const normalized = normalizeIdentityPath(filePathOrDir);
+    const normalizedColumn = identityPathSql('local_path');
     const repos = this.db.prepare(
       `SELECT id, full_name, local_path, remote_url FROM (
          SELECT id, full_name, local_path, remote_url,
-                lower(replace(local_path, '\\', '/')) AS normalized_path FROM repositories
+                ${normalizedColumn} AS normalized_path FROM repositories
        )
         WHERE normalized_path = ?
            OR (substr(?, 1, length(normalized_path)) = normalized_path
@@ -170,7 +192,7 @@ export class Store {
     let longestPathLen = -1;
 
     for (const repo of repos) {
-      const repoPath = repo.local_path.replace(/\\/g, '/').toLowerCase();
+      const repoPath = normalizeIdentityPath(repo.local_path);
       if (normalized === repoPath || normalized.startsWith(repoPath + '/')) {
         if (repoPath.length > longestPathLen) {
           longestPathLen = repoPath.length;

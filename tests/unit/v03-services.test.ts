@@ -305,6 +305,18 @@ describe('v0.3 shared intelligence services', () => {
     expect(h.store.findRepositoryForPath('C:/dev/alpha/src/main.ts')).toBeNull();
   });
 
+  it.runIf(process.platform !== 'win32')('keeps case-distinct project and repository paths separate on POSIX', () => {
+    h.store.upsertProject('/dev/Projects/demo', 'upper', 'scan');
+    h.store.upsertProject('/dev/projects/demo', 'lower', 'scan');
+    expect(h.store.findProjectForPath('/dev/Projects/demo/src/main.ts')?.name).toBe('upper');
+    expect(h.store.findProjectForPath('/dev/projects/demo/src/main.ts')?.name).toBe('lower');
+
+    h.store.upsertRepository('/dev/Projects/demo', 'owner/upper');
+    h.store.upsertRepository('/dev/projects/demo', 'owner/lower');
+    expect(h.store.findRepositoryForPath('/dev/Projects/demo/src/main.ts')?.fullName).toBe('owner/upper');
+    expect(h.store.findRepositoryForPath('/dev/projects/demo/src/main.ts')?.fullName).toBe('owner/lower');
+  });
+
   it('matches multiple FTS terms without requiring a literal AND phrase', () => {
     const repoId = h.store.upsertRepository('C:/dev/x', 'acme/x');
     h.store.upsertCommit(repoId, 'hash1', 'fix auth flow', 'dev', '2026-11-29T10:00:00.000Z', '2026-11-29T10:00:00.000Z');
