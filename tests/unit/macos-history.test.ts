@@ -7,6 +7,7 @@ import {
   parseZshHistory,
   parseBashHistory,
   parseFishHistory,
+  decodeZshMetaBytes,
   ZshHistoryCollector,
   BashHistoryCollector,
   FishHistoryCollector,
@@ -41,20 +42,53 @@ describe('macOS shell history parsers', () => {
     ]);
   });
 
-  it('parses bash history timestamps and multi-line commands', () => {
+  it('parses bash history timestamps and assembles lithist multiline commands', () => {
     const entries = parseBashHistory([
       '#1700000100',
       'git branch',
       '#1700000200',
-      'echo hello \\',
-      'world',
+      'for i in 1 2 3; do',
+      '  echo $i',
+      'done',
+      '#1700000300',
       'plain command',
     ].join('\n') + '\n', '2024-05-01T00:00:00.000Z');
     expect(entries).toEqual([
       { command: 'git branch', executedAt: new Date(1700000100 * 1000).toISOString(), timestampKind: 'observed' },
-      { command: 'echo hello \nworld', executedAt: new Date(1700000200 * 1000).toISOString(), timestampKind: 'observed' },
-      { command: 'plain command', executedAt: '2024-05-01T00:00:00.000Z', timestampKind: 'inferred' },
+      { command: 'for i in 1 2 3; do\n  echo $i\ndone', executedAt: new Date(1700000200 * 1000).toISOString(), timestampKind: 'observed' },
+      { command: 'plain command', executedAt: new Date(1700000300 * 1000).toISOString(), timestampKind: 'observed' },
     ]);
+  });
+
+  it('keeps untimestamped bash history line-by-line with backslash continuation', () => {
+    const entries = parseBashHistory([
+      'echo one \\',
+      'two',
+      'echo three',
+    ].join('\n') + '\n', '2024-05-01T00:00:00.000Z');
+    expect(entries).toEqual([
+      { command: 'echo one \ntwo', executedAt: '2024-05-01T00:00:00.000Z', timestampKind: 'inferred' },
+      { command: 'echo three', executedAt: '2024-05-01T00:00:00.000Z', timestampKind: 'inferred' },
+    ]);
+  });
+
+  it('reverses zsh Meta-byte encoding before UTF-8 decoding', () => {
+    // `echo 文` as zsh stores it: 0x83 escapes each continuation byte.
+    const encoded = Buffer.from([0x65, 0x63, 0x68, 0x6f, 0x20, 0xe6, 0x83, 0xb6, 0x83, 0xa7]);
+    expect(decodeZshMetaBytes(encoded).toString('utf-8')).toBe('echo 文');
+    expect(decodeZshMetaBytes(Buffer.from('echo plain', 'utf-8')).toString('utf-8')).toBe('echo plain');
+  });
+
+  it('decodes zsh Meta bytes when importing a history file', async () => {
+    const local = mkdtempSync(join(tmpdir(), 'dejavu-zsh-meta-'));
+    try {
+      const file = join(local, '.zsh_history');
+      writeFileSync(file, Buffer.from([0x65, 0x63, 0x68, 0x6f, 0x20, 0xe6, 0x83, 0xb6, 0x83, 0xa7, 0x0a]));
+      const result = await new ZshHistoryCollector(file).import();
+      expect(result.commands.map((entry) => entry.command)).toEqual(['echo 文']);
+    } finally {
+      rmSync(local, { recursive: true, force: true });
+    }
   });
 
   it('parses fish history blocks, escaped newlines and missing timestamps', () => {
@@ -101,7 +135,7 @@ describe('macOS shell history parsers', () => {
     expect(entries[4].timestampKind).toBe('observed');
   });
 
-  it('handles malformed, duplicate and continuation edge cases in bash history', () => {
+  it('handles malformed timestamps and blank-line boundaries in bash history', () => {
     const content = [
       '#0',
       'zero timestamp',
@@ -123,19 +157,18 @@ describe('macOS shell history parsers', () => {
       '#0',
       'zero timestamp',
       'huge timestamp',
-      'first \ncontinued',
-      'second \\\\',
-      'separate',
+      'first \\\ncontinued\nsecond \\\\\nseparate',
       'after blank line',
       'timed',
     ]);
     expect(entries[0].timestampKind).toBe('inferred');
     expect(entries[1].timestampKind).toBe('inferred');
+    expect(entries[2].timestampKind).toBe('inferred');
     expect(entries[3].timestampKind).toBe('observed');
     expect(entries[3].executedAt).toBe(new Date(1700000000 * 1000).toISOString());
     // A timestamp line does not leak across a blank line.
-    expect(entries[6].timestampKind).toBe('inferred');
-    expect(entries[7].timestampKind).toBe('observed');
+    expect(entries[4].timestampKind).toBe('inferred');
+    expect(entries[5].timestampKind).toBe('observed');
   });
 
   it('handles fish escapes, empty commands and folded continuation lines', () => {

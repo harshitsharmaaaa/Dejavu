@@ -107,26 +107,22 @@ const ZSH_EXTENDED_HEADER = /^:\s*(\d+):(\d+);([\s\S]*)$/;
 /**
  * Zsh history:
  * - Extended format: `: <begin-epoch>:<elapsed>;<command>` per entry.
- * - Multi-line commands are stored with a trailing backslash continuation or
- *   as raw continuation lines; both are re-joined into one command.
- * - Plain format (no extended header) has no timestamps: all entries are
- *   labelled inferred and mapped to the file mtime.
+ * - Multi-line commands are encoded with a trailing backslash before the
+ *   physical newline (with or without EXTENDED_HISTORY). Exactly the final
+ *   encoding backslash is removed; a literal backslash the user typed before
+ *   it is preserved.
+ * - Records are delimited by their native markers (extended header, or the
+ *   absence of a continuation backslash), never by "the file contains any
+ *   extended header". A plain record following an extended one therefore
+ *   starts a new entry instead of being appended to it.
+ * - Plain format has no timestamps: entries are labelled inferred and mapped
+ *   to the file mtime.
  */
 export function parseZshHistory(content: string, fallbackTimestamp: string): ParsedHistoryEntry[] {
   const lines = content.replace(/\r\n/g, '\n').split('\n');
-  const hasExtended = lines.some((line) => ZSH_EXTENDED_HEADER.test(line));
   const entries: ParsedHistoryEntry[] = [];
+  let current: ParsedHistoryEntry | null = null;
 
-  if (!hasExtended) {
-    for (const line of lines) {
-      const command = line.trim();
-      if (!command) continue;
-      pushEntry(entries, command, fallbackTimestamp, 'inferred');
-    }
-    return entries;
-  }
-
-  let current: { command: string; executedAt: string; timestampKind: 'observed' | 'inferred' } | null = null;
   const flush = (): void => {
     if (!current) return;
     pushEntry(entries, current.command, current.executedAt, current.timestampKind);
@@ -145,21 +141,13 @@ export function parseZshHistory(content: string, fallbackTimestamp: string): Par
       };
       continue;
     }
-    if (!current) {
-      // Plain entries before the first extended header are still preserved.
-      const command = line.trim();
-      if (command) pushEntry(entries, command, fallbackTimestamp, 'inferred');
+    if (current && current.command.endsWith('\\')) {
+      current.command = current.command.slice(0, -1) + '\n' + line;
       continue;
     }
-    // Continuation of a multi-line command. A trailing single backslash is
-    // zsh's escaped-newline marker; drop it and keep the newline.
-    const existing = current.command;
-    const trailingBackslashes = /\\+$/.exec(existing)?.[0].length ?? 0;
-    if (trailingBackslashes % 2 === 1) {
-      current.command = existing.slice(0, -1) + '\n' + line;
-    } else {
-      current.command = existing + '\n' + line;
-    }
+    // No continuation marker: this is a separate (plain) record.
+    flush();
+    current = { command: line, executedAt: fallbackTimestamp, timestampKind: 'inferred' };
   }
   flush();
   return entries;
@@ -171,58 +159,81 @@ const BASH_TIMESTAMP_LINE = /^#(\d{9,})$/;
  * Bash history:
  * - `#<epoch-seconds>` lines are written before a command when HISTTIMEFORMAT
  *   is configured. Those commands are labelled observed.
- * - Commands without a preceding timestamp line cannot be dated precisely and
- *   are labelled inferred using the file mtime.
- * - Multi-line entries joined with a trailing backslash are re-joined.
+ * - With `lithist` enabled a multi-line command is stored under one timestamp
+ *   as raw continuation lines (no trailing backslashes). A timestamp boundary
+ *   therefore ends a record; everything until the next timestamp belongs to
+ *   the same command.
+ * - Files without any timestamp retain line-by-line handling; a trailing
+ *   backslash joins the next physical line into the same command.
+ * - Untimestamped lines in an otherwise timestamped file are still separate
+ *   commands and are labelled inferred using the file mtime.
  */
 export function parseBashHistory(content: string, fallbackTimestamp: string): ParsedHistoryEntry[] {
   const lines = content.replace(/\r\n/g, '\n').split('\n');
   const entries: ParsedHistoryEntry[] = [];
-  let pending: { executedAt: string; timestampKind: 'observed' | 'inferred' } | null = null;
-  let pendingCommand: string | null = null;
+  const hasTimestamps = lines.some((line) => BASH_TIMESTAMP_LINE.test(line));
 
-  const flushPendingCommand = (): void => {
-    if (pendingCommand === null) return;
-    if (pending) {
-      pushEntry(entries, pendingCommand, pending.executedAt, pending.timestampKind);
-    } else {
-      pushEntry(entries, pendingCommand, fallbackTimestamp, 'inferred');
+  if (!hasTimestamps) {
+    let pending: string | null = null;
+    const flush = (): void => {
+      if (pending === null) return;
+      pushEntry(entries, pending, fallbackTimestamp, 'inferred');
+      pending = null;
+    };
+    for (const line of lines) {
+      if (line.trim() === '') {
+        flush();
+        continue;
+      }
+      if (pending !== null && pending.endsWith('\\')) {
+        pending = pending.slice(0, -1) + '\n' + line;
+        continue;
+      }
+      flush();
+      pending = line;
     }
-    pending = null;
-    pendingCommand = null;
+    flush();
+    return entries;
+  }
+
+  let pendingTime: { executedAt: string; timestampKind: 'observed' | 'inferred' } | null = null;
+  let commandLines: string[] = [];
+  const flush = (): void => {
+    if (commandLines.length > 0) {
+      const command = commandLines.join('\n');
+      if (pendingTime) pushEntry(entries, command, pendingTime.executedAt, pendingTime.timestampKind);
+      else pushEntry(entries, command, fallbackTimestamp, 'inferred');
+    }
+    pendingTime = null;
+    commandLines = [];
   };
 
   for (const line of lines) {
     const timestamp = BASH_TIMESTAMP_LINE.exec(line);
     if (timestamp) {
-      flushPendingCommand();
+      flush();
       const time = epochSecondsToIso(timestamp[1], fallbackTimestamp);
-      pending = { executedAt: time.executedAt, timestampKind: time.observed ? 'observed' : 'inferred' };
+      pendingTime = { executedAt: time.executedAt, timestampKind: time.observed ? 'observed' : 'inferred' };
       continue;
     }
     if (line.trim() === '') {
-      flushPendingCommand();
-      // A timestamp line must immediately precede its command; do not carry
-      // it across a blank line in a malformed or hand-edited history file.
-      pending = null;
+      // A blank line ends the record; a timestamp never leaks across it.
+      flush();
       continue;
     }
-    if (pendingCommand === null) {
-      pendingCommand = line;
+    if (!pendingTime) {
+      // No timestamp introduced this line, so it cannot be part of a
+      // timestamped record.
+      pushEntry(entries, line, fallbackTimestamp, 'inferred');
       continue;
     }
-    // Trailing backslash continuation (lithist / multi-line edits).
-    const trailingBackslashes = /\\+$/.exec(pendingCommand)?.[0].length ?? 0;
-    if (trailingBackslashes % 2 === 1) {
-      pendingCommand = pendingCommand.slice(0, -1) + '\n' + line;
-    } else {
-      // No continuation marker: treat this as a separate command without a
-      // fresh timestamp (cannot safely attribute the previous timestamp twice).
-      flushPendingCommand();
-      pendingCommand = line;
-    }
+    // Same record as the preceding timestamp. With `lithist`, Bash stores a
+    // multiline command as raw physical lines with no continuation marker, so
+    // lines are preserved verbatim; the timestamp boundary is the record
+    // boundary.
+    commandLines.push(line);
   }
-  flushPendingCommand();
+  flush();
   return entries;
 }
 
@@ -310,10 +321,37 @@ export function parseFishHistory(content: string, fallbackTimestamp: string): Pa
   return entries;
 }
 
-function readHistoryFile(filePath: string): string | null {
+/** zsh's internal Meta marker for escaped high/invalid bytes in history. */
+const ZSH_META = 0x83;
+
+/**
+ * Reverse zsh's native Meta-byte encoding before UTF-8 decoding.
+ *
+ * zsh stores bytes it cannot represent literally as `0x83` followed by
+ * `byte ^ 0x20`. Decoding the raw file as UTF-8 first corrupts non-ASCII
+ * commands (for example `echo 文`) before parsing, redaction or command-ID
+ * generation can see them. Bash and Fish histories remain plain UTF-8.
+ */
+export function decodeZshMetaBytes(buffer: Buffer): Buffer {
+  const output = Buffer.allocUnsafe(buffer.length);
+  let out = 0;
+  for (let index = 0; index < buffer.length; index++) {
+    const byte = buffer[index];
+    if (byte === ZSH_META && index + 1 < buffer.length) {
+      output[out++] = buffer[index + 1] ^ 0x20;
+      index++;
+    } else {
+      output[out++] = byte;
+    }
+  }
+  return output.subarray(0, out);
+}
+
+function readHistoryFile(filePath: string, decodeZshMeta = false): string | null {
   try {
     if (!existsSync(filePath)) return null;
-    return readFileSync(filePath, 'utf-8');
+    const buffer = readFileSync(filePath);
+    return (decodeZshMeta ? decodeZshMetaBytes(buffer) : buffer).toString('utf-8');
   } catch {
     // Permission errors / unreadable files are skipped gracefully.
     return null;
@@ -354,11 +392,18 @@ function importOne(
   shell: MacShellName,
   filePath: string,
   parse: (content: string, fallbackTimestamp: string) => ParsedHistoryEntry[],
+  decodeZshMeta = false,
 ): HistoryImportResult {
-  const content = readHistoryFile(filePath);
+  const content = readHistoryFile(filePath, decodeZshMeta);
   if (content === null) return { commands: [], source: `${shell}_history` };
   const entries = parse(content, inferTimestamp(filePath));
   return { commands: toRawEvents(shell, entries), source: `${shell}_history` };
+}
+
+function appendImported(commands: RawCommandEvent[], imported: HistoryImportResult): void {
+  // Append iteratively: spreading a large history array into a function call
+  // can exceed the runtime argument limit and abort all later collectors.
+  for (const command of imported.commands) commands.push(command);
 }
 
 export class ZshHistoryCollector implements HistoryCollector {
@@ -371,7 +416,7 @@ export class ZshHistoryCollector implements HistoryCollector {
   async import(): Promise<HistoryImportResult> {
     const commands: RawCommandEvent[] = [];
     for (const filePath of this.getHistoryPaths()) {
-      commands.push(...importOne('zsh', filePath, parseZshHistory).commands);
+      appendImported(commands, importOne('zsh', filePath, parseZshHistory, true));
     }
     return { commands, source: 'zsh_history' };
   }
@@ -387,7 +432,7 @@ export class BashHistoryCollector implements HistoryCollector {
   async import(): Promise<HistoryImportResult> {
     const commands: RawCommandEvent[] = [];
     for (const filePath of this.getHistoryPaths()) {
-      commands.push(...importOne('bash', filePath, parseBashHistory).commands);
+      appendImported(commands, importOne('bash', filePath, parseBashHistory));
     }
     return { commands, source: 'bash_history' };
   }
@@ -403,7 +448,7 @@ export class FishHistoryCollector implements HistoryCollector {
   async import(): Promise<HistoryImportResult> {
     const commands: RawCommandEvent[] = [];
     for (const filePath of this.getHistoryPaths()) {
-      commands.push(...importOne('fish', filePath, parseFishHistory).commands);
+      appendImported(commands, importOne('fish', filePath, parseFishHistory));
     }
     return { commands, source: 'fish_history' };
   }
@@ -426,7 +471,7 @@ export class MacOsShellHistoryCollector implements HistoryCollector {
     const sources: string[] = [];
     for (const collector of this.collectors) {
       const result = await collector.import();
-      commands.push(...result.commands);
+      appendImported(commands, result);
       if (result.commands.length > 0) sources.push(result.source);
     }
     return { commands, source: sources.length > 0 ? sources.join('+') : 'macos_shell_history' };
