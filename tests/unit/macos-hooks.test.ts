@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { spawnSync } from 'child_process';
+import { spawn, spawnSync } from 'child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, unlinkSync, writeFileSync } from 'fs';
 import { dirname, join } from 'path';
+import { pathToFileURL } from 'url';
 import { tmpdir } from 'os';
 import {
   buildBashHookScript,
@@ -425,6 +426,67 @@ describe.runIf(process.platform === 'darwin')('macOS shell hooks and integration
     rmSync(paths.pausePath, { recursive: true, force: true });
     resumeMacShellTracking();
     expect(loadConfig().tracking.paused).toBe(false);
+  });
+
+  it('serializes helper appends with the shared POSIX spool lock', async () => {
+    enableMacShellHooks({ shells: ['zsh'], home, env: process.env });
+    const paths = getMacShellPaths();
+    const entered = join(root, 'lock-entered');
+    const release = join(root, 'lock-release');
+    const lockModuleUrl = pathToFileURL(join(process.cwd(), 'src', 'shell', 'spoolLock.ts')).href;
+    const script = `
+import { withSpoolLockSync } from ${JSON.stringify(lockModuleUrl)};
+import { existsSync, writeFileSync } from 'node:fs';
+const wait = new Int32Array(new SharedArrayBuffer(4));
+withSpoolLockSync(process.argv[1], () => {
+  writeFileSync(process.argv[2], 'held');
+  while (!existsSync(process.argv[3])) Atomics.wait(wait, 0, 0, 5);
+});
+`;
+    const holder = spawn(process.execPath, [
+      '--experimental-strip-types', '--no-warnings', '--input-type=module', '-e', script,
+      paths.logPath, entered, release,
+    ], { stdio: ['ignore', 'ignore', 'pipe'] });
+    let holderError = '';
+    holder.stderr.on('data', (chunk: Buffer) => { holderError += chunk.toString('utf-8'); });
+    const holderExit = new Promise<number | null>((resolve, reject) => {
+      holder.on('error', reject);
+      holder.on('close', resolve);
+    });
+    let helper: ReturnType<typeof spawn> | null = null;
+    try {
+      const deadline = Date.now() + 5000;
+      while (!existsSync(entered)) {
+        if (Date.now() >= deadline) throw new Error(`lock holder never started: ${holderError}`);
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+
+      helper = spawn(process.execPath, [paths.helperPath, 'command'], {
+        env: {
+          ...process.env,
+          DEJAVU_SESSION: 's',
+          DEJAVU_SHELL: 'zsh',
+          DEJAVU_CWD: home,
+          DEJAVU_COMMAND: 'echo locked',
+        },
+        stdio: 'ignore',
+      });
+      // The helper must block on ${log}.lock instead of appending immediately.
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      expect(existsSync(paths.logPath)).toBe(false);
+
+      writeFileSync(release, 'release');
+      await holderExit;
+      await new Promise<void>((resolve, reject) => {
+        helper!.on('error', reject);
+        helper!.on('close', () => resolve());
+      });
+      expect(readFileSync(paths.logPath, 'utf-8')).toContain('echo locked');
+    } finally {
+      try { writeFileSync(release, 'release'); } catch { /* already released */ }
+      await holderExit.catch(() => undefined);
+      helper?.kill();
+    }
   });
 
   it('executes the zsh hook end-to-end when zsh is installed', () => {
