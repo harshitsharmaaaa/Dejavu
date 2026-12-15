@@ -13,7 +13,7 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, rmdirSync, unlinkSync
 import { basename, join } from 'path';
 import { homedir } from 'os';
 import { getAppDataDir, getConfigPath } from '../../../core/paths/paths.js';
-import { loadConfig, saveConfig } from '../../../core/config/config.js';
+import { defaultConfig, loadConfig, saveConfig } from '../../../core/config/config.js';
 import { findExecutableInPath, type MacShellName } from '../system/shells.js';
 
 export const MACOS_CHECKPOINT_SOURCE = 'macos_shell_jsonl';
@@ -106,10 +106,10 @@ const RECOVERY_PATH = LOCK_PATH + '.recover';
 const MALFORMED_LOCK_GRACE_MS = 2000;
 const RECOVERY_LOCK_GRACE_MS = 2000;
 const LOCK_TIMEOUT_MS = 30000;
-// Must match defaultConfig.exclusions in src/core/config/config.ts. When a
+// Mirrors defaultConfig.exclusions from src/core/config/config.ts. When a
 // config file predates the exclusions key, capture-time filtering must not
 // silently fall back to an empty list.
-const DEFAULT_EXCLUSIONS = ['node_modules', '.git', 'dist', 'build', 'out', 'coverage', 'vendor', '__pycache__'];
+const DEFAULT_EXCLUSIONS = ${JSON.stringify(defaultConfig.exclusions)};
 const LOCK_WAIT = new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT));
 
 function norm(value) {
