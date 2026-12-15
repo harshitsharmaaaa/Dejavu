@@ -297,6 +297,136 @@ describe.runIf(process.platform === 'darwin')('macOS shell hooks and integration
     expect(prompts[prompts.length - 1].cwd).toBe(realSub);
   });
 
+  it('patches the existing Bash login profile instead of shadowing it with .bash_profile', () => {
+    const profile = join(home, '.profile');
+    const bashrc = join(home, '.bashrc');
+    writeFileSync(profile, 'export PATH="$HOME/bin:$PATH"\n', 'utf-8');
+
+    const result = enableMacShellHooks({ shells: ['bash'], home, env: process.env });
+    // Login Bash reads the first existing file of .bash_profile, .bash_login,
+    // .profile. Creating .bash_profile here would hide the user's .profile.
+    expect(existsSync(join(home, '.bash_profile'))).toBe(false);
+    expect(result.changed).toEqual(expect.arrayContaining([profile, bashrc]));
+    expect(readFileSync(profile, 'utf-8')).toContain('dejavu.bash');
+    expect(readFileSync(bashrc, 'utf-8')).toContain('dejavu.bash');
+    expect(getEnabledMacRcProfiles(process.env, home)).toEqual(expect.arrayContaining([profile, bashrc]));
+
+    const disabled = disableMacShellHooks();
+    expect(disabled).toEqual(expect.arrayContaining([profile, bashrc]));
+    expect(readFileSync(profile, 'utf-8')).toBe('export PATH="$HOME/bin:$PATH"\n');
+    expect(readFileSync(profile, 'utf-8')).not.toContain('DEJAVU');
+  });
+
+  it('emits a command event when the Bash history number advances even if the text is unchanged', () => {
+    const probe = spawnSync('bash', ['--version'], { encoding: 'utf-8' });
+    if (probe.status !== 0) return;
+    enableMacShellHooks({ shells: ['bash'], home, env: process.env });
+    const result = spawnSync('bash', ['--noprofile', '--norc', '-i'], {
+      cwd: home,
+      encoding: 'utf-8',
+      input: 'unset HISTCONTROL\n. "$HOME/.bash_profile"\necho repeat\necho repeat\nexit 0\n',
+      env: { ...process.env, PATH: `${dirname(process.execPath)}:${process.env.PATH || '/usr/bin:/bin'}` },
+      timeout: 8000,
+    });
+    expect(result.status, result.stderr).toBe(0);
+    const records = readFileSync(getMacShellPaths().logPath, 'utf-8')
+      .trim().split('\n').map((line) => JSON.parse(line) as Record<string, unknown>);
+    const repeated = records.filter((record) => record.kind === 'command' && record.command === 'echo repeat');
+    expect(repeated).toHaveLength(2);
+  });
+
+  it('pairs Bash prompts with the admitted command instead of the post-command directory', () => {
+    const probe = spawnSync('bash', ['--version'], { encoding: 'utf-8' });
+    if (probe.status !== 0) return;
+    enableMacShellHooks({ shells: ['bash'], home, env: process.env });
+    const repo = join(root, 'repo');
+    const excluded = join(repo, 'node_modules');
+    mkdirSync(excluded, { recursive: true });
+    const result = spawnSync('bash', ['--noprofile', '--norc', '-i'], {
+      cwd: excluded,
+      encoding: 'utf-8',
+      // `cd ..` is suppressed because its pre-command cwd is excluded. Its
+      // prompt must be suppressed too, otherwise it would mark an earlier
+      // allowed command with this exit status.
+      input: '. "$HOME/.bash_profile"\ncd ..\necho hi\nexit 0\n',
+      env: { ...process.env, PATH: `${dirname(process.execPath)}:${process.env.PATH || '/usr/bin:/bin'}` },
+      timeout: 8000,
+    });
+    expect(result.status, result.stderr).toBe(0);
+    const records = readFileSync(getMacShellPaths().logPath, 'utf-8')
+      .trim().split('\n').map((line) => JSON.parse(line) as Record<string, unknown>);
+    const commands = records.filter((record) => record.kind === 'command');
+    const prompts = records.filter((record) => record.kind === 'prompt_at');
+    expect(commands.map((record) => record.command)).toEqual(['echo hi']);
+    expect(prompts).toHaveLength(commands.length);
+    expect(prompts[0].cwd).toBe(realpathSync(repo));
+  });
+
+  it('uses the default exclusion list when the helper config omits exclusions', () => {
+    enableMacShellHooks({ shells: ['zsh'], home, env: process.env });
+    const configPath = join(appData, 'dejavu', 'config.json');
+    const raw = JSON.parse(readFileSync(configPath, 'utf-8')) as Record<string, unknown>;
+    delete raw.exclusions;
+    writeFileSync(configPath, JSON.stringify(raw), 'utf-8');
+
+    const excludedDir = join(home, 'node_modules');
+    mkdirSync(excludedDir, { recursive: true });
+    runHelper('command', {
+      DEJAVU_SESSION: 's', DEJAVU_SHELL: 'zsh', DEJAVU_CWD: excludedDir, DEJAVU_COMMAND: 'echo excluded-dir',
+    });
+    runHelper('command', {
+      DEJAVU_SESSION: 's', DEJAVU_SHELL: 'zsh', DEJAVU_CWD: home, DEJAVU_COMMAND: 'echo allowed-dir',
+    });
+    const spool = readFileSync(getMacShellPaths().logPath, 'utf-8');
+    expect(spool).not.toContain('excluded-dir');
+    expect(spool).toContain('allowed-dir');
+  });
+
+  it('does not report active tracking from config alone or from leftover markers', () => {
+    let config = loadConfig();
+    config.tracking.enabled = true;
+    config.tracking.shellIntegration = true;
+    saveConfig(config);
+    // Enabled config without installed hooks/profiles is not active tracking.
+    expect(getMacShellStatus().isEnabled).toBe(false);
+
+    enableMacShellHooks({ shells: ['zsh'], home, env: process.env });
+    expect(getMacShellStatus().isEnabled).toBe(true);
+    config = loadConfig();
+    config.tracking.enabled = false;
+    saveConfig(config);
+    const status = getMacShellStatus();
+    // Installation evidence stays visible, but effective tracking is disabled.
+    expect(status.enabledProfiles.length).toBeGreaterThan(0);
+    expect(status.moduleExists).toBe(true);
+    expect(status.isEnabled).toBe(false);
+  });
+
+  it('fails without enabling tracking when no configured profile can be patched', () => {
+    // A directory at the profile path is readable-checkable but not writable,
+    // so patchRc fails without throwing on a read-only file (which may run as root).
+    mkdirSync(join(home, '.zshrc'));
+    expect(() => enableMacShellHooks({ shells: ['zsh'], home, env: process.env }))
+      .toThrow(/no configured profile could be updated/);
+    expect(loadConfig().tracking.enabled).toBe(false);
+  });
+
+  it('refuses to report resume success when the pause file cannot be removed', () => {
+    enableMacShellHooks({ shells: ['zsh'], home, env: process.env });
+    pauseMacShellTracking();
+    const paths = getMacShellPaths();
+    rmSync(paths.pausePath, { force: true });
+    mkdirSync(paths.pausePath);
+
+    expect(() => resumeMacShellTracking()).toThrow(/Unable to remove pause file/);
+    expect(loadConfig().tracking.paused).toBe(true);
+    expect(existsSync(paths.pausePath)).toBe(true);
+
+    rmSync(paths.pausePath, { recursive: true, force: true });
+    resumeMacShellTracking();
+    expect(loadConfig().tracking.paused).toBe(false);
+  });
+
   it('executes the zsh hook end-to-end when zsh is installed', () => {
     const probe = spawnSync('zsh', ['--version'], { encoding: 'utf-8' });
     if (probe.status !== 0) return;
@@ -319,8 +449,12 @@ describe.runIf(process.platform === 'darwin')('macOS shell hooks and integration
     expect(helper).toContain('PAUSE_PATH');
     expect(helper).toContain('SECRET_PATTERNS');
     expect(helper).toContain('isSuppressed');
-    expect(helper).toContain('tracking.enabled !== true');
-    expect(helper).toContain('tracking.shellIntegration === false');
+    expect(helper).toContain('tracking.enabled === true');
+    expect(helper).toContain('tracking.shellIntegration !== false');
+    // Privacy must be re-checked inside the spool critical section so a config
+    // change saved while an event is pending still prevents capture.
+    expect(helper).toContain('withSpoolLock');
+    expect(helper).toContain('captureAllowed(config)');
     expect(helper).toContain('[REDACTED]');
     expect(helper).not.toContain('process.stdout.write');
   });

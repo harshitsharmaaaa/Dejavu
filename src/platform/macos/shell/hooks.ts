@@ -51,6 +51,8 @@ function resolveFromHome(home: string, value: string): string {
 export function getRcPaths(env: NodeJS.ProcessEnv = process.env, home: string = homeDir(env)): {
   zsh: string;
   bashProfile: string;
+  bashLogin: string;
+  profile: string;
   bashrc: string;
   fish: string;
 } {
@@ -61,6 +63,8 @@ export function getRcPaths(env: NodeJS.ProcessEnv = process.env, home: string = 
   return {
     zsh: join(zdotdir, '.zshrc'),
     bashProfile: join(home, '.bash_profile'),
+    bashLogin: join(home, '.bash_login'),
+    profile: join(home, '.profile'),
     bashrc: join(home, '.bashrc'),
     fish: join(xdgConfig, 'fish', 'config.fish'),
   };
@@ -69,7 +73,14 @@ export function getRcPaths(env: NodeJS.ProcessEnv = process.env, home: string = 
 /** Every path that could hold a DEJAVU marker snippet; used for status/disable. */
 export function getAllRcCandidates(env: NodeJS.ProcessEnv = process.env, home: string = homeDir(env)): string[] {
   const paths = getRcPaths(env, home);
-  return Array.from(new Set([paths.zsh, paths.bashProfile, paths.bashrc, paths.fish]));
+  return Array.from(new Set([
+    paths.zsh,
+    paths.bashProfile,
+    paths.bashLogin,
+    paths.profile,
+    paths.bashrc,
+    paths.fish,
+  ]));
 }
 
 function shellQuote(value: string): string {
@@ -83,12 +94,23 @@ function shellDoubleQuoteEscape(value: string): string {
 export function buildHookHelper(paths: MacShellPaths = getMacShellPaths()): string {
   return String.raw`#!/usr/bin/env node
 // DEJAVU shell hook helper (macOS). Generated automatically. Do not edit.
-import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { appendFileSync, closeSync, existsSync, fsyncSync, linkSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
 import { dirname } from 'node:path';
 
 const LOG_PATH = ${JSON.stringify(paths.logPath)};
 const PAUSE_PATH = ${JSON.stringify(paths.pausePath)};
 const CONFIG_PATH = ${JSON.stringify(getConfigPath())};
+const LOCK_PATH = LOG_PATH + '.lock';
+const RECOVERY_PATH = LOCK_PATH + '.recover';
+const MALFORMED_LOCK_GRACE_MS = 2000;
+const RECOVERY_LOCK_GRACE_MS = 2000;
+const LOCK_TIMEOUT_MS = 30000;
+// Must match defaultConfig.exclusions in src/core/config/config.ts. When a
+// config file predates the exclusions key, capture-time filtering must not
+// silently fall back to an empty list.
+const DEFAULT_EXCLUSIONS = ['node_modules', '.git', 'dist', 'build', 'out', 'coverage', 'vendor', '__pycache__'];
+const LOCK_WAIT = new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT));
 
 function norm(value) {
   return String(value).replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
@@ -103,11 +125,15 @@ function readConfig() {
   }
 }
 
+function exclusionsOf(config) {
+  return Array.isArray(config.exclusions) ? config.exclusions : DEFAULT_EXCLUSIONS;
+}
+
 function isSuppressed(cwd, config) {
   if (!cwd) return false;
   const normalized = norm(cwd);
   const segments = normalized.split('/').filter(Boolean);
-  for (const raw of Array.isArray(config.exclusions) ? config.exclusions : []) {
+  for (const raw of exclusionsOf(config)) {
     const pattern = norm(raw);
     if (pattern.length < 2 || pattern === '.' || pattern === '..' || pattern === '/') continue;
     if (pattern.includes('/')) {
@@ -122,6 +148,17 @@ function isSuppressed(cwd, config) {
     if (normalized === optedOut || normalized.startsWith(optedOut + '/')) return true;
   }
   return false;
+}
+
+function captureAllowed(config) {
+  const tracking = config.tracking || {};
+  // Fail closed: capture requires explicit enabled state and an installed,
+  // unpaused integration. This stops already-loaded shell hooks immediately
+  // after 'dejavu shell disable', 'shell pause' or tracking.enabled=false.
+  return !existsSync(PAUSE_PATH)
+    && tracking.enabled === true
+    && tracking.paused !== true
+    && tracking.shellIntegration !== false;
 }
 
 const SECRET_PATTERNS = [
@@ -144,20 +181,166 @@ function redact(value) {
   return output;
 }
 
+function errorCode(error) {
+  return error && typeof error === 'object' && 'code' in error ? String(error.code) : undefined;
+}
+
+function pidIsAlive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return errorCode(error) !== 'ESRCH';
+  }
+}
+
+function readLock(path) {
+  try {
+    const token = readFileSync(path, 'utf8');
+    const firstLine = token.split('\n', 1)[0].trim();
+    let mtimeMs = null;
+    try {
+      mtimeMs = statSync(path).mtimeMs;
+    } catch {
+      // File disappeared between read and stat.
+    }
+    const pid = /^\d+$/.test(firstLine) ? Number(firstLine) : NaN;
+    return { token, pid: Number.isInteger(pid) && pid > 0 ? pid : null, mtimeMs };
+  } catch {
+    return null;
+  }
+}
+
+function lockIsStale(snapshot, graceMs) {
+  if (!snapshot) return false;
+  if (snapshot.pid !== null) return !pidIsAlive(snapshot.pid);
+  if (snapshot.mtimeMs === null) return false;
+  return Date.now() - snapshot.mtimeMs > graceMs;
+}
+
+function writeAll(fd, value) {
+  const buffer = Buffer.from(value, 'utf8');
+  let offset = 0;
+  while (offset < buffer.length) offset += writeSync(fd, buffer, offset, buffer.length - offset);
+}
+
+function makeTokenFile(lockPath, token) {
+  const tempPath = lockPath + '.' + process.pid + '.' + randomBytes(6).toString('hex') + '.tmp';
+  const fd = openSync(tempPath, 'wx', 0o600);
+  try {
+    writeAll(fd, token);
+    fsyncSync(fd);
+  } catch (error) {
+    try { closeSync(fd); } catch { /* ignore */ }
+    try { unlinkSync(tempPath); } catch { /* ignore */ }
+    throw error;
+  }
+  closeSync(fd);
+  return tempPath;
+}
+
+// Publish only a complete token: a hard link fails with EEXIST when another
+// owner already published, so creation is atomic first-writer-wins.
+function publishLock(lockPath, token) {
+  const tempPath = makeTokenFile(lockPath, token);
+  try {
+    linkSync(tempPath, lockPath);
+    return true;
+  } catch (error) {
+    if (errorCode(error) === 'EEXIST') return false;
+    throw error;
+  } finally {
+    try { unlinkSync(tempPath); } catch { /* ignore */ }
+  }
+}
+
+// rename never leaves the pathname absent, so a concurrent acquirer cannot
+// slip into a gap between recovery and publication.
+function replaceLock(lockPath, token) {
+  const tempPath = makeTokenFile(lockPath, token);
+  try {
+    renameSync(tempPath, lockPath);
+  } finally {
+    try { unlinkSync(tempPath); } catch { /* ignore */ }
+  }
+}
+
+function releaseLock(lockPath, token) {
+  try {
+    if (readFileSync(lockPath, 'utf8') === token) unlinkSync(lockPath);
+  } catch {
+    // Already removed, replaced, or unreadable: never delete another owner's lock.
+  }
+}
+
+function newToken() {
+  return process.pid + '\n' + randomBytes(8).toString('hex') + '\n';
+}
+
+function acquireRecoveryLock() {
+  const token = newToken();
+  if (publishLock(RECOVERY_PATH, token)) return token;
+  const snapshot = readLock(RECOVERY_PATH);
+  if (!lockIsStale(snapshot, RECOVERY_LOCK_GRACE_MS)) return null;
+  const confirmed = readLock(RECOVERY_PATH);
+  if (!confirmed || confirmed.token !== snapshot.token || !lockIsStale(confirmed, RECOVERY_LOCK_GRACE_MS)) return null;
+  replaceLock(RECOVERY_PATH, token);
+  const published = readLock(RECOVERY_PATH);
+  return published && published.token === token ? token : null;
+}
+
+function replaceStaleLock(token, driver) {
+  if (!driver) return false;
+  try {
+    const snapshot = readLock(LOCK_PATH);
+    if (!lockIsStale(snapshot, MALFORMED_LOCK_GRACE_MS)) return false;
+    const confirmed = readLock(LOCK_PATH);
+    if (!confirmed || confirmed.token !== snapshot.token || !lockIsStale(confirmed, MALFORMED_LOCK_GRACE_MS)) return false;
+    replaceLock(LOCK_PATH, token);
+    const publishedMain = readLock(LOCK_PATH);
+    const publishedDriver = readLock(RECOVERY_PATH);
+    if (!publishedMain || publishedMain.token !== token || !publishedDriver || publishedDriver.token !== driver) {
+      releaseLock(LOCK_PATH, token);
+      return false;
+    }
+    return true;
+  } finally {
+    releaseLock(RECOVERY_PATH, driver);
+  }
+}
+
+function withSpoolLock(operation) {
+  const token = newToken();
+  const deadline = Date.now() + LOCK_TIMEOUT_MS;
+  let acquired = false;
+  while (true) {
+    if (publishLock(LOCK_PATH, token)) {
+      acquired = true;
+      break;
+    }
+    const snapshot = readLock(LOCK_PATH);
+    if (lockIsStale(snapshot, MALFORMED_LOCK_GRACE_MS)) {
+      const driver = acquireRecoveryLock();
+      if (replaceStaleLock(token, driver)) {
+        acquired = true;
+        break;
+      }
+    }
+    if (Date.now() >= deadline) return false;
+    Atomics.wait(LOCK_WAIT, 0, 0, 10);
+  }
+  try {
+    return operation();
+  } finally {
+    if (acquired) releaseLock(LOCK_PATH, token);
+  }
+}
+
 const kind = process.argv[2];
-const config = readConfig();
-const tracking = config.tracking || {};
-// Fail closed: capture requires explicit enabled state and an installed,
-// unpaused integration. This stops already-loaded shell hooks immediately
-// after 'dejavu shell disable' or 'config --set tracking.enabled false'.
-if (
-  existsSync(PAUSE_PATH) ||
-  tracking.enabled !== true ||
-  tracking.paused === true ||
-  tracking.shellIntegration === false
-) process.exit(0);
+const initialConfig = readConfig();
+if (!captureAllowed(initialConfig)) process.exit(0);
 const cwd = process.env.DEJAVU_CWD || null;
-if ((kind === 'command' || kind === 'prompt_at') && isSuppressed(cwd, config)) process.exit(0);
+if ((kind === 'command' || kind === 'prompt_at') && isSuppressed(cwd, initialConfig)) process.exit(0);
 
 const now = new Date().toISOString();
 const session = process.env.DEJAVU_SESSION || 'unknown_session';
@@ -180,7 +363,15 @@ if (kind === 'session_start') {
 if (!record) process.exit(0);
 try {
   mkdirSync(dirname(LOG_PATH), { recursive: true, mode: 0o700 });
-  appendFileSync(LOG_PATH, JSON.stringify(record) + '\n', { encoding: 'utf8', mode: 0o600 });
+  withSpoolLock(function () {
+    // Reload inside the shared critical section. A privacy change saved while
+    // this event was pending must apply before its text reaches the spool;
+    // ingestion filtering alone would leave the text on disk.
+    const config = readConfig();
+    if (!captureAllowed(config)) return;
+    if ((kind === 'command' || kind === 'prompt_at') && isSuppressed(process.env.DEJAVU_CWD || null, config)) return;
+    appendFileSync(LOG_PATH, JSON.stringify(record) + '\n', { encoding: 'utf8', mode: 0o600 });
+  });
 } catch {
   // Hook failures must never break the interactive shell.
 }
@@ -194,16 +385,26 @@ export function buildZshHookScript(paths: MacShellPaths = getMacShellPaths()): s
 if [ -z "\${_DEJAVU_HOOK_LOADED:-}" ]; then
   _DEJAVU_HOOK_LOADED=1
   _dejavu_session="zsh-$$-$(date +%s)"
+  _dejavu_command_cwd="$PWD"
+  _dejavu_command_pending=0
   _dejavu_emit() {
     [ -e ${pause} ] && return 0
     DEJAVU_SESSION="$_dejavu_session" DEJAVU_SHELL=zsh command node ${helper} "$1" >/dev/null 2>&1 || true
   }
   _dejavu_preexec() {
+    _dejavu_command_cwd="$PWD"
+    _dejavu_command_pending=1
     DEJAVU_COMMAND="$1" DEJAVU_CWD="$PWD" _dejavu_emit command
   }
   _dejavu_precmd() {
     local _dejavu_status=$?
-    DEJAVU_EXIT="$_dejavu_status" DEJAVU_CWD="$PWD" _dejavu_emit prompt_at
+    # Pair the prompt with the command that was admitted: the pre-command cwd
+    # is the cwd the helper used for exclusion checks, so a command suppressed
+    # from an excluded directory cannot update an earlier command's result.
+    if [ "$_dejavu_command_pending" = "1" ]; then
+      _dejavu_command_pending=0
+      DEJAVU_EXIT="$_dejavu_status" DEJAVU_CWD="$_dejavu_command_cwd" _dejavu_emit prompt_at
+    fi
     return $_dejavu_status
   }
   _dejavu_zshexit() {
@@ -226,25 +427,42 @@ if [ -z "\${_DEJAVU_HOOK_LOADED:-}" ]; then
   _DEJAVU_HOOK_LOADED=1
   _dejavu_session="bash-$$-$(date +%s)"
   _dejavu_initialized=0
+  _dejavu_last_num=""
   _dejavu_last=""
   _dejavu_last_cwd="$PWD"
+  _dejavu_command_pending=0
   _dejavu_emit() {
     [ -e ${pause} ] && return 0
     DEJAVU_SESSION="$_dejavu_session" DEJAVU_SHELL=bash command node ${helper} "$1" >/dev/null 2>&1 || true
   }
   _dejavu_prompt() {
     local _dejavu_status=$?
-    local _dejavu_line
-    _dejavu_line="$(HISTTIMEFORMAT= command history 1 2>/dev/null | sed 's/^[[:space:]]*[0-9][0-9]*[* ]*//')"
+    local _dejavu_hist _dejavu_line _dejavu_num _dejavu_command_cwd
+    _dejavu_command_cwd="$_dejavu_last_cwd"
+    _dejavu_hist="$(HISTTIMEFORMAT= command history 1 2>/dev/null)"
+    # Track the history number separately from the text so repeating the exact
+    # same command still produces a new command event.
+    _dejavu_num="$(printf '%s\\n' "$_dejavu_hist" | sed -n 's/^[[:space:]]*\\([0-9][0-9]*\\)[* ]*.*$/\\1/p')"
+    _dejavu_line="$(printf '%s\\n' "$_dejavu_hist" | sed -n 's/^[[:space:]]*[0-9][0-9]*[* ]*//p')"
+    _dejavu_command_pending=0
     if [ "$_dejavu_initialized" = "0" ]; then
       _dejavu_initialized=1
+      _dejavu_last_num="$_dejavu_num"
       _dejavu_last="$_dejavu_line"
-    elif [ -n "$_dejavu_line" ] && [ "$_dejavu_line" != "$_dejavu_last" ]; then
-      _dejavu_last="$_dejavu_line"
-      DEJAVU_COMMAND="$_dejavu_line" DEJAVU_CWD="$_dejavu_last_cwd" _dejavu_emit command
+    elif [ -n "$_dejavu_line" ]; then
+      if { [ -n "$_dejavu_num" ] && [ "$_dejavu_num" != "$_dejavu_last_num" ]; } \\
+        || { [ -z "$_dejavu_num" ] && [ "$_dejavu_line" != "$_dejavu_last" ]; }; then
+        _dejavu_last_num="$_dejavu_num"
+        _dejavu_last="$_dejavu_line"
+        _dejavu_command_pending=1
+        DEJAVU_COMMAND="$_dejavu_line" DEJAVU_CWD="$_dejavu_command_cwd" _dejavu_emit command
+      fi
     fi
     _dejavu_last_cwd="$PWD"
-    DEJAVU_EXIT="$_dejavu_status" DEJAVU_CWD="$PWD" _dejavu_emit prompt_at
+    if [ "$_dejavu_command_pending" = "1" ]; then
+      _dejavu_command_pending=0
+      DEJAVU_EXIT="$_dejavu_status" DEJAVU_CWD="$_dejavu_command_cwd" _dejavu_emit prompt_at
+    fi
     return $_dejavu_status
   }
   if [ -n "\${PROMPT_COMMAND:-}" ]; then
@@ -270,28 +488,38 @@ export function buildFishHookScript(paths: MacShellPaths = getMacShellPaths()): 
 if not set -q _DEJAVU_HOOK_LOADED
   set -g _DEJAVU_HOOK_LOADED 1
   set -g _dejavu_session "fish-$fish_pid-"(date +%s)
+  set -g _dejavu_command_pending 0
+  set -g _dejavu_command_cwd ""
   function _dejavu_emit
     if test -e ${pause}
       return 0
     end
-    set -lx DEJAVU_SESSION "$_dejavu_session"
-    set -lx DEJAVU_SHELL fish
-    switch $argv[1]
-      case command
-        set -lx DEJAVU_COMMAND "$argv[2]"
-        set -lx DEJAVU_CWD "$argv[3]"
-      case prompt_at
-        set -lx DEJAVU_EXIT "$argv[2]"
-        set -lx DEJAVU_CWD "$argv[3]"
+    # Function-scoped exported variables survive the metadata branch below and
+    # are visible to node. Block-local set -l values would expire first.
+    set -fx DEJAVU_SESSION "$_dejavu_session"
+    set -fx DEJAVU_SHELL fish
+    if test "$argv[1]" = command
+      set -fx DEJAVU_COMMAND "$argv[2]"
+      set -fx DEJAVU_CWD "$argv[3]"
+    else if test "$argv[1]" = prompt_at
+      set -fx DEJAVU_EXIT "$argv[2]"
+      set -fx DEJAVU_CWD "$argv[3]"
     end
     command node ${helper} $argv[1] >/dev/null 2>&1
   end
   function _dejavu_preexec --on-event fish_preexec
+    set -g _dejavu_command_cwd "$PWD"
+    set -g _dejavu_command_pending 1
     _dejavu_emit command "$argv[1]" "$PWD"
   end
   function _dejavu_postexec --on-event fish_postexec
     set -l _dejavu_status $status
-    _dejavu_emit prompt_at "$_dejavu_status" "$PWD"
+    # Pair the prompt with the pre-command cwd so a suppressed command cannot
+    # update an earlier command's exit status.
+    if test "$_dejavu_command_pending" = 1
+      set -g _dejavu_command_pending 0
+      _dejavu_emit prompt_at "$_dejavu_status" "$_dejavu_command_cwd"
+    end
   end
   function _dejavu_fish_exit --on-event fish_exit
     _dejavu_emit session_end
@@ -321,10 +549,16 @@ function rcSnippet(shell: MacShellName, paths: MacShellPaths): string {
   ].join('\n');
 }
 
-function pickBashRc(env: NodeJS.ProcessEnv, home: string): { path: string; exists: boolean } {
-  const paths = getRcPaths(env, home);
-  if (existsSync(paths.bashProfile)) return { path: paths.bashProfile, exists: true };
-  if (existsSync(paths.bashrc)) return { path: paths.bashrc, exists: true };
+/**
+ * Bash login precedence: the first existing file of `.bash_profile`,
+ * `.bash_login`, then `.profile`. Creating `.bash_profile` when a later
+ * candidate exists would silently stop Bash from reading the user's existing
+ * startup file, so only fall back to it when none exist.
+ */
+function pickBashLoginRc(paths: ReturnType<typeof getRcPaths>): { path: string; exists: boolean } {
+  for (const candidate of [paths.bashProfile, paths.bashLogin, paths.profile]) {
+    if (existsSync(candidate)) return { path: candidate, exists: true };
+  }
   return { path: paths.bashProfile, exists: false };
 }
 
@@ -346,6 +580,7 @@ export function resolveRcTargets(
 
   const consider = (shell: MacShellName, path: string): void => {
     if (requested && !requested.has(shell)) return;
+    if (targets.some((target) => target.shell === shell && target.path === path)) return;
     const fileExists = existsSync(path);
     const available = Boolean(findExecutableInPath(shell, env));
     const force = Boolean(requested && requested.has(shell));
@@ -355,8 +590,11 @@ export function resolveRcTargets(
   };
 
   consider('zsh', paths.zsh);
-  const bash = pickBashRc(env, home);
-  consider('bash', bash.path);
+  // Login and interactive non-login Bash read different startup files. Patch
+  // both so a hook loads in either mode, even when neither file sources the
+  // other. The hook script's load guard prevents duplicate registration.
+  consider('bash', pickBashLoginRc(paths).path);
+  consider('bash', paths.bashrc);
   consider('fish', paths.fish);
 
   if (targets.length === 0) {
@@ -412,6 +650,14 @@ export function hookFilesExist(paths: MacShellPaths = getMacShellPaths()): boole
     && existsSync(join(paths.hooksDir, 'dejavu.fish'));
 }
 
+function rcHasMarker(path: string): boolean {
+  try {
+    return existsSync(path) && readFileSync(path, 'utf-8').includes(START_MARKER);
+  } catch {
+    return false;
+  }
+}
+
 export function enableMacShellHooks(options: { shells?: string[]; env?: NodeJS.ProcessEnv; home?: string } = {}): {
   modulePath: string;
   changed: string[];
@@ -427,13 +673,27 @@ export function enableMacShellHooks(options: { shells?: string[]; env?: NodeJS.P
   const targets = resolveRcTargets(options);
   const changed: string[] = [];
   const shells: string[] = [];
+  const failed: string[] = [];
+  let prepared = 0;
   for (const target of targets) {
     if (patchRc(target.path, rcSnippet(target.shell, paths))) {
       changed.push(target.path);
       if (!shells.includes(target.shell)) shells.push(target.shell);
-    } else if (existsSync(target.path) && readFileSync(target.path, 'utf-8').includes(START_MARKER)) {
+      prepared++;
+    } else if (rcHasMarker(target.path)) {
+      // Already patched by an earlier enable: installation evidence, not a
+      // failure, and changed stays empty so callers do not report a rewrite.
       if (!shells.includes(target.shell)) shells.push(target.shell);
+      prepared++;
+    } else {
+      failed.push(target.path);
     }
+  }
+  if (prepared === 0) {
+    throw new Error(
+      `Unable to enable shell integration: no configured profile could be updated (${failed.join(', ')}). `
+      + 'Check file permissions; tracking was not enabled.',
+    );
   }
   const config = loadConfig();
   config.tracking.enabled = true;
@@ -498,8 +758,14 @@ export function resumeMacShellTracking(): void {
   if (existsSync(pausePath)) {
     try {
       unlinkSync(pausePath);
-    } catch {
-      // Ignore if cannot delete.
+    } catch (error) {
+      // A surviving pause file keeps the helper and loaded hooks blocked, so
+      // never save tracking.paused=false unless removal actually happened.
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+        throw new Error(
+          `Unable to remove pause file ${pausePath}: ${(error as Error).message}. Tracking remains paused.`,
+        );
+      }
     }
   }
   const config = loadConfig();

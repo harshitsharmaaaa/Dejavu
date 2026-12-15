@@ -78,17 +78,24 @@ describe.runIf(process.platform !== 'win32')('POSIX spool lock concurrency', () 
 
   it('publishes complete lock contents atomically to concurrent readers', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'dejavu-spool-lock-atomic-'));
+    let exitPromise: Promise<ChildResult> | null = null;
     try {
       const spoolPath = join(dir, 'counter.txt');
       writeFileSync(spoolPath, '0', 'utf-8');
       const lockPath = `${spoolPath}.lock`;
+      const enteredPath = join(dir, 'entered');
+      const releasePath = join(dir, 'release');
       const script = `
 import { withSpoolLockSync } from ${JSON.stringify(lockModuleUrl)};
-import { writeFileSync } from 'node:fs';
+import { existsSync, writeFileSync } from 'node:fs';
 const spoolPath = process.argv[1];
+const enteredPath = process.argv[2];
+const releasePath = process.argv[3];
 withSpoolLockSync(spoolPath, () => {
-  writeFileSync(process.argv[2], 'locked');
-  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 400);
+  writeFileSync(enteredPath, 'locked');
+  // Hold the lock until the parent acknowledges that it sampled the contents.
+  const wait = new Int32Array(new SharedArrayBuffer(4));
+  while (!existsSync(releasePath)) Atomics.wait(wait, 0, 0, 5);
 });
 `;
       const child = spawn(process.execPath, [
@@ -98,30 +105,32 @@ withSpoolLockSync(spoolPath, () => {
         '-e',
         script,
         spoolPath,
-        join(dir, 'entered'),
+        enteredPath,
+        releasePath,
       ], { stdio: ['ignore', 'pipe', 'pipe'] });
-      const exitPromise = new Promise<ChildResult>((resolve, reject) => {
+      exitPromise = new Promise<ChildResult>((resolve, reject) => {
         let stderr = '';
         child.stderr.on('data', (chunk: Buffer) => { stderr += chunk.toString('utf-8'); });
         child.on('error', reject);
         child.on('close', (code) => resolve({ code, stdout: '', stderr }));
       });
 
-      let observedContent: string | null = null;
       const deadline = Date.now() + 5000;
-      while (Date.now() < deadline) {
-        if (existsSync(lockPath)) {
-          observedContent = readFileSync(lockPath, 'utf-8');
-          break;
-        }
+      while (!existsSync(enteredPath)) {
+        if (Date.now() >= deadline) throw new Error('child never entered the protected section');
         await new Promise((resolve) => setTimeout(resolve, 2));
       }
-      expect(observedContent).not.toBeNull();
-      expect(observedContent!).toMatch(/^\d+\n[0-9a-f]{16}\n$/);
+      // The child is still holding the lock, so the read cannot race release.
+      const observedContent = readFileSync(lockPath, 'utf-8');
+      expect(observedContent).toMatch(/^\d+\n[0-9a-f]{16}\n$/);
+      writeFileSync(releasePath, 'release');
       const result = await exitPromise;
       expect(result.code, result.stderr).toBe(0);
       expect(existsSync(lockPath)).toBe(false);
     } finally {
+      // Always release the child, even if an assertion failed before acknowledgement.
+      try { writeFileSync(join(dir, 'release'), 'release'); } catch { /* already released */ }
+      if (exitPromise) await exitPromise.catch(() => undefined);
       rmSync(dir, { recursive: true, force: true });
     }
   }, 20000);

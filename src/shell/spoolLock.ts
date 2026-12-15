@@ -1,10 +1,22 @@
 import { spawnSync } from 'child_process';
 import { randomBytes } from 'crypto';
-import { closeSync, existsSync, linkSync, openSync, readFileSync, statSync, unlinkSync, writeSync } from 'fs';
+import {
+  closeSync,
+  existsSync,
+  fsyncSync,
+  linkSync,
+  openSync,
+  readFileSync,
+  renameSync,
+  statSync,
+  unlinkSync,
+  writeSync,
+} from 'fs';
 
 const lockWait = new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT));
 const RECOVERY_LOCK_GRACE_MS = 2000;
 const MALFORMED_LOCK_GRACE_MS = 2000;
+const LOCK_TIMEOUT_MS = 30_000;
 
 function errorCode(error: unknown): string | undefined {
   return error instanceof Error && 'code' in error ? String(error.code) : undefined;
@@ -52,19 +64,28 @@ function pidIsAlive(pid: number): boolean {
   }
 }
 
+function writeAllSync(fd: number, value: string): void {
+  const buffer = Buffer.from(value, 'utf-8');
+  let offset = 0;
+  while (offset < buffer.length) {
+    offset += writeSync(fd, buffer, offset, buffer.length - offset);
+  }
+}
+
 /** Acquire the Windows spool lock using the existing open('wx') contract. */
 function acquireSpoolLockWindows(lockPath: string): number {
-  const deadline = Date.now() + 30_000;
+  const deadline = Date.now() + LOCK_TIMEOUT_MS;
   let nextRecoveryAttempt = 0;
   while (true) {
     try {
       const fd = openSync(lockPath, 'wx', 0o600);
       try {
-        writeSync(fd, `${process.pid}\n`, null, 'utf-8');
+        writeAllSync(fd, `${process.pid}\n`);
+        fsyncSync(fd);
         return fd;
       } catch (error) {
         closeSync(fd);
-        unlinkSync(lockPath);
+        try { unlinkSync(lockPath); } catch { /* ignore */ }
         throw error;
       }
     } catch (error) {
@@ -84,40 +105,69 @@ function newLockToken(): string {
   return `${process.pid}\n${randomBytes(8).toString('hex')}\n`;
 }
 
+interface LockSnapshot {
+  token: string;
+  pid: number | null;
+  mtimeMs: number | null;
+}
+
 /**
- * Create a lock file whose complete contents are visible atomically.
- *
- * The token is written to a private temporary file in the same directory and
- * then hard-linked into place. `link` fails with EEXIST if the lock already
- * exists, so no process can observe an empty or partially-written PID file.
+ * Create a private temporary file containing the complete ownership token.
+ * The temporary file is only published after every token byte has been
+ * written and flushed, so a reader can never observe a truncated token that
+ * would later defeat token-checked release.
+ */
+function createTokenFile(lockPath: string, token: string): string {
+  const tempPath = `${lockPath}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
+  const fd = openSync(tempPath, 'wx', 0o600);
+  try {
+    writeAllSync(fd, token);
+    fsyncSync(fd);
+  } catch (error) {
+    try { closeSync(fd); } catch { /* ignore */ }
+    try { unlinkSync(tempPath); } catch { /* ignore */ }
+    throw error;
+  }
+  closeSync(fd);
+  return tempPath;
+}
+
+/**
+ * Publish a lock without ever exposing an empty or partial file. A hard link
+ * fails with EEXIST when another owner already published, so creation is an
+ * atomic first-writer-wins operation.
  */
 function createLockAtomically(lockPath: string, token: string): boolean {
-  const tempPath = `${lockPath}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
-  let fd: number | null = null;
+  const tempPath = createTokenFile(lockPath, token);
   try {
-    fd = openSync(tempPath, 'wx', 0o600);
-    writeSync(fd, token, null, 'utf-8');
-    closeSync(fd);
-    fd = null;
-    try {
-      linkSync(tempPath, lockPath);
-      return true;
-    } catch (error) {
-      if (errorCode(error) === 'EEXIST') return false;
-      throw error;
-    }
+    linkSync(tempPath, lockPath);
+    return true;
+  } catch (error) {
+    if (errorCode(error) === 'EEXIST') return false;
+    throw error;
   } finally {
-    if (fd !== null) {
-      try { closeSync(fd); } catch { /* ignore */ }
-    }
     try { unlinkSync(tempPath); } catch { /* ignore */ }
   }
 }
 
-function lockOwnerInfo(lockPath: string): { pid: number | null; mtimeMs: number | null } {
+/**
+ * Atomically replace an existing lock with one containing our complete token.
+ * `rename` never leaves the lock pathname absent, so a concurrent acquirer
+ * cannot slip into the gap and create a second lock.
+ */
+function replaceLockAtomically(lockPath: string, token: string): void {
+  const tempPath = createTokenFile(lockPath, token);
   try {
-    const content = readFileSync(lockPath, 'utf-8');
-    const firstLine = content.split('\n', 1)[0].trim();
+    renameSync(tempPath, lockPath);
+  } finally {
+    try { unlinkSync(tempPath); } catch { /* ignore */ }
+  }
+}
+
+function lockSnapshot(lockPath: string): LockSnapshot | null {
+  try {
+    const token = readFileSync(lockPath, 'utf-8');
+    const firstLine = token.split('\n', 1)[0]?.trim() ?? '';
     const pid = /^\d+$/.test(firstLine) ? Number(firstLine) : NaN;
     let mtimeMs: number | null = null;
     try {
@@ -126,11 +176,12 @@ function lockOwnerInfo(lockPath: string): { pid: number | null; mtimeMs: number 
       // File disappeared between read and stat.
     }
     return {
+      token,
       pid: Number.isInteger(pid) && pid > 0 ? pid : null,
       mtimeMs,
     };
   } catch {
-    return { pid: null, mtimeMs: null };
+    return null;
   }
 }
 
@@ -139,76 +190,94 @@ function lockOwnerInfo(lockPath: string): { pid: number | null; mtimeMs: number 
  * lock files are only considered stale after a short grace period so an
  * old-version process mid-write is not preempted.
  */
-function isPosixLockStale(lockPath: string, malformedGraceMs: number): boolean {
-  const info = lockOwnerInfo(lockPath);
-  if (info.pid !== null) return !pidIsAlive(info.pid);
-  if (info.mtimeMs === null) return false;
-  return Date.now() - info.mtimeMs > malformedGraceMs;
+function isPosixLockStale(snapshot: LockSnapshot | null, malformedGraceMs: number): boolean {
+  if (!snapshot) return false;
+  if (snapshot.pid !== null) return !pidIsAlive(snapshot.pid);
+  if (snapshot.mtimeMs === null) return false;
+  return Date.now() - snapshot.mtimeMs > malformedGraceMs;
 }
 
-function releaseRecoveryLock(recoveryPath: string, token: string): void {
+/** Remove a lock only when it still contains exactly our ownership token. */
+function releaseLockFile(lockPath: string, token: string): void {
   try {
-    if (readFileSync(recoveryPath, 'utf-8') === token) unlinkSync(recoveryPath);
+    if (readFileSync(lockPath, 'utf-8') === token) unlinkSync(lockPath);
   } catch {
-    // Already removed or unreadable.
+    // Already removed, replaced, or unreadable: never delete another owner's lock.
   }
-}
-
-function tryAcquireRecoveryLock(recoveryPath: string): string | null {
-  const token = newLockToken();
-  if (createLockAtomically(recoveryPath, token)) return token;
-  if (isPosixLockStale(recoveryPath, RECOVERY_LOCK_GRACE_MS)) {
-    try {
-      if (isPosixLockStale(recoveryPath, RECOVERY_LOCK_GRACE_MS)) unlinkSync(recoveryPath);
-    } catch {
-      // Another process recovered it first.
-    }
-  }
-  return null;
 }
 
 /**
- * Serialize stale-lock reclamation with a short-lived recovery mutex. The
- * stale check is repeated while holding the mutex, so two processes racing to
- * recover the same dead lock cannot unlink a freshly-acquired live lock.
+ * Acquire the recovery mutex. Recovery of an abandoned recovery mutex uses an
+ * atomic rename-replace, never a pathname unlink after a stale check, so a
+ * live replacement can never be removed by a delayed recoverer.
  */
-function tryRecoverStalePosixLock(lockPath: string): boolean {
-  const recoveryPath = `${lockPath}.recover`;
-  const token = tryAcquireRecoveryLock(recoveryPath);
-  if (!token) return false;
+function tryAcquireRecoveryLock(recoveryPath: string): string | null {
+  const token = newLockToken();
+  if (createLockAtomically(recoveryPath, token)) return token;
+
+  const snapshot = lockSnapshot(recoveryPath);
+  if (!isPosixLockStale(snapshot, RECOVERY_LOCK_GRACE_MS)) return null;
+
+  // Re-read immediately before replacing: only abandon a mutex whose owner is
+  // still gone and whose token has not changed under us.
+  const confirmed = lockSnapshot(recoveryPath);
+  if (!confirmed || confirmed.token !== snapshot!.token || !isPosixLockStale(confirmed, RECOVERY_LOCK_GRACE_MS)) {
+    return null;
+  }
+  replaceLockAtomically(recoveryPath, token);
+  const published = lockSnapshot(recoveryPath);
+  return published && published.token === token ? token : null;
+}
+
+/**
+ * Reclaim a stale main lock while holding the recovery mutex.
+ *
+ * The replacement is an atomic rename over the old lock: the pathname is never
+ * absent, so a concurrent first-writer-wins acquisition cannot observe a gap.
+ * After publishing we verify both the main lock token and that we still own the
+ * recovery mutex. Only the process that observes both can enter the protected
+ * callback; a recoverer that lost the race releases its own token and retries.
+ */
+function tryReplaceStalePosixLock(lockPath: string, token: string, driver: string | null): boolean {
+  if (!driver) return false;
   try {
-    if (!existsSync(lockPath)) return true;
-    if (!isPosixLockStale(lockPath, MALFORMED_LOCK_GRACE_MS)) return false;
-    try {
-      unlinkSync(lockPath);
-      return true;
-    } catch (error) {
-      if (errorCode(error) === 'ENOENT') return true;
+    const snapshot = lockSnapshot(lockPath);
+    if (!snapshot) return false;
+    if (!isPosixLockStale(snapshot, MALFORMED_LOCK_GRACE_MS)) return false;
+
+    // Re-check identity immediately before the atomic replace. The rename
+    // keeps the pathname occupied, so only recovery holders can change it.
+    const confirmed = lockSnapshot(lockPath);
+    if (!confirmed || confirmed.token !== snapshot.token) return false;
+    if (!isPosixLockStale(confirmed, MALFORMED_LOCK_GRACE_MS)) return false;
+
+    replaceLockAtomically(lockPath, token);
+    const publishedMain = lockSnapshot(lockPath);
+    const publishedDriver = lockSnapshot(`${lockPath}.recover`);
+    if (publishedMain?.token !== token || publishedDriver?.token !== driver) {
+      releaseLockFile(lockPath, token);
       return false;
     }
+    return true;
   } finally {
-    releaseRecoveryLock(recoveryPath, token);
+    releaseLockFile(`${lockPath}.recover`, driver);
   }
 }
 
 function acquireSpoolLockPosix(lockPath: string): string {
   const token = newLockToken();
-  const deadline = Date.now() + 30_000;
+  const recoveryPath = `${lockPath}.recover`;
+  const deadline = Date.now() + LOCK_TIMEOUT_MS;
   while (true) {
     if (createLockAtomically(lockPath, token)) return token;
-    if (isPosixLockStale(lockPath, MALFORMED_LOCK_GRACE_MS)) {
-      tryRecoverStalePosixLock(lockPath);
+
+    const snapshot = lockSnapshot(lockPath);
+    if (isPosixLockStale(snapshot, MALFORMED_LOCK_GRACE_MS)) {
+      const driver = tryAcquireRecoveryLock(recoveryPath);
+      if (tryReplaceStalePosixLock(lockPath, token, driver)) return token;
     }
     if (Date.now() >= deadline) throw new Error(`Timed out waiting for spool lock ${lockPath}.`);
     Atomics.wait(lockWait, 0, 0, 10);
-  }
-}
-
-function releaseSpoolLockPosix(lockPath: string, token: string): void {
-  try {
-    if (readFileSync(lockPath, 'utf-8') === token) unlinkSync(lockPath);
-  } catch {
-    // Lock was already removed.
   }
 }
 
@@ -230,6 +299,6 @@ export function withSpoolLockSync<T>(spoolPath: string, operation: () => T): T {
   try {
     return operation();
   } finally {
-    releaseSpoolLockPosix(lockPath, token);
+    releaseLockFile(lockPath, token);
   }
 }

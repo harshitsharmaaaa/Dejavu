@@ -31,14 +31,21 @@ export function getMacShellStatus(): ShellIntegrationStatus {
   const enabledProfiles = getEnabledMacRcProfiles();
   const enabledShells = Array.from(new Set(enabledProfiles.map(shellForRcPath)));
   const config = loadConfig();
-  const isEnabled = enabledProfiles.length > 0 || config.tracking.enabled;
+  const moduleExists = hookFilesExist(paths);
+  // Effective tracking requires all of: installed hook files, at least one
+  // patched profile, and an explicit enabled/installed config state. A leftover
+  // rc marker after `tracking.enabled=false` is installation evidence only.
+  const isEnabled = moduleExists
+    && enabledProfiles.length > 0
+    && config.tracking.enabled
+    && config.tracking.shellIntegration;
   const isPaused = isMacShellTrackingPaused();
   return {
     platform: 'darwin',
     shellLabel: 'Zsh / Bash / Fish',
     isEnabled,
     isPaused,
-    moduleExists: hookFilesExist(paths),
+    moduleExists,
     modulePath: paths.hooksDir,
     logPath: paths.logPath,
     pausePath: paths.pausePath,
