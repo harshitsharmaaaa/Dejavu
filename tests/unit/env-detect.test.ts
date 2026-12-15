@@ -21,5 +21,10 @@ describe('GitHub CLI auth status parsing', () => {
       'github.com\n  ✓ Logged in to github.com account null (keyring)',
       0,
     )).toEqual({ authenticated: true, user: null });
+    // `log` is a valid GitHub account name, not a placeholder.
+    expect(parseGitHubAuthStatus(
+      'github.com\n  ✓ Logged in to github.com account log (keyring)',
+      0,
+    )).toEqual({ authenticated: true, user: 'log' });
   });
 });

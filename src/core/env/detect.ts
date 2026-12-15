@@ -73,9 +73,9 @@ export function parseGitHubAuthStatus(
   }
   const match = authStatus.match(/\baccount\s+([^\s(]+)/i);
   const candidate = match?.[1]?.replace(/[),.;]+$/, '');
-  const user = candidate && candidate.toLowerCase() !== 'null' && candidate.toLowerCase() !== 'log'
-    ? candidate
-    : null;
+  // `log` is a valid GitHub account name. Only the literal placeholder `null`
+  // (and a missing match) means the account is unknown.
+  const user = candidate && candidate.toLowerCase() !== 'null' ? candidate : null;
   return { authenticated: true, user };
 }
 

@@ -1,7 +1,7 @@
 /** macOS shell and terminal detection (read-only, bounded). */
 
 import { spawnSync } from 'child_process';
-import { accessSync, constants, existsSync } from 'fs';
+import { accessSync, constants, existsSync, statSync } from 'fs';
 import { basename, delimiter, isAbsolute, join } from 'path';
 import { homedir } from 'os';
 import { resolveDefaultHistoryPaths } from '../shell/history.js';
@@ -22,6 +22,10 @@ export function findExecutableInPath(name: string, env: NodeJS.ProcessEnv = proc
     try {
       if (!existsSync(candidate)) continue;
       accessSync(candidate, constants.X_OK);
+      // X_OK also permits searching a directory. Report only regular files so
+      // a PATH entry containing a directory named `zsh` cannot masquerade as
+      // the executable; statSync follows symlinks, so real shell links work.
+      if (!statSync(candidate).isFile()) continue;
       return candidate;
     } catch {
       // Try next PATH entry.

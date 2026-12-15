@@ -26,8 +26,10 @@ export interface LaunchAgentConfig {
   stdoutPath: string;
   stderrPath: string;
   workingDirectory?: string;
-  /** PATH only; launchd's default PATH may omit Homebrew and user tool directories. */
+  /** Login-shell PATH; launchd's default PATH may omit Homebrew and user tool directories. */
   environmentPath?: string;
+  /** Selected data-directory override (`APPDATA`) so scheduled sync uses the same store. */
+  environmentAppData?: string;
 }
 
 export interface LaunchAgentDeps {
@@ -97,12 +99,24 @@ export function buildLaunchAgentPlist(config: LaunchAgentConfig): string {
   if (config.workingDirectory) {
     lines.push('  <key>WorkingDirectory</key>', `  <string>${xmlEscape(config.workingDirectory)}</string>`);
   }
+  const environmentEntries: Array<[string, string]> = [];
   if (config.environmentPath && config.environmentPath.trim().length > 0) {
+    environmentEntries.push(['PATH', config.environmentPath]);
+  }
+  if (config.environmentAppData && config.environmentAppData.trim().length > 0) {
+    // The CLI honours APPDATA as an explicit data-directory override on every
+    // platform. Scheduled sync must use the same store as the interactive CLI
+    // rather than silently falling back to the platform default directory.
+    environmentEntries.push(['APPDATA', config.environmentAppData]);
+  }
+  if (environmentEntries.length > 0) {
     lines.push(
       '  <key>EnvironmentVariables</key>',
       '  <dict>',
-      '    <key>PATH</key>',
-      `    <string>${xmlEscape(config.environmentPath)}</string>`,
+      ...environmentEntries.flatMap(([key, value]) => [
+        `    <key>${xmlEscape(key)}</key>`,
+        `    <string>${xmlEscape(value)}</string>`,
+      ]),
       '  </dict>',
     );
   }
@@ -124,6 +138,7 @@ export function getLaunchAgentConfig(options: {
   const stderrPath = logPath.replace(/\.jsonl$/, '') + '.launchagent.err.log';
   const env = options.env || process.env;
   const environmentPath = env.PATH && env.PATH.trim().length > 0 ? env.PATH : undefined;
+  const environmentAppData = env.APPDATA && env.APPDATA.trim().length > 0 ? env.APPDATA : undefined;
   return {
     label: LAUNCH_AGENT_LABEL,
     nodePath: process.execPath,
@@ -133,6 +148,7 @@ export function getLaunchAgentConfig(options: {
     stdoutPath,
     stderrPath,
     ...(environmentPath ? { environmentPath } : {}),
+    ...(environmentAppData ? { environmentAppData } : {}),
   };
 }
 
@@ -183,12 +199,17 @@ export function getLaunchAgentStatus(deps: LaunchAgentDeps = {}): {
       // Ignore unreadable plist detail.
     }
   }
-  const loaded = installed ? isLaunchAgentLoaded(currentUid(deps), deps) : false;
+  // Always query launchd: a job can stay loaded after its plist is removed (or
+  // after a partial `bootout`), and `background status` must report that truth
+  // instead of assuming loaded === installed.
+  const loaded = isLaunchAgentLoaded(currentUid(deps), deps);
   const detail = installed
     ? loaded
       ? `Loaded as gui/${currentUid(deps)}/${LAUNCH_AGENT_LABEL} (runs as your user; no root privileges).`
       : `Installed at ${plistPath} but not currently loaded by launchctl.`
-    : 'No DEJAVU LaunchAgent is installed. Optional background sync is disabled by default.';
+    : loaded
+      ? `Loaded as gui/${currentUid(deps)}/${LAUNCH_AGENT_LABEL}, but no plist is installed at ${plistPath}.`
+      : 'No DEJAVU LaunchAgent is installed. Optional background sync is disabled by default.';
   return { installed, loaded, label: LAUNCH_AGENT_LABEL, plistPath, intervalMinutes, detail };
 }
 

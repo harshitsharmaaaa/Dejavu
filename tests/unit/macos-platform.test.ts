@@ -1,11 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { spawnSync } from 'child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import React from 'react';
 import { renderToString } from 'ink';
-import { getAppDataDir, getConfigPath, getDatabasePath, getLogPath } from '../../src/core/paths/paths.js';
+import { getAppDataDir, getConfigPath, getDatabasePath, getLogPath, dedupeScanRootsByFilesystemIdentity } from '../../src/core/paths/paths.js';
 import { resetPlatformAdapterForTests, getPlatformAdapter } from '../../src/platform/index.js';
 import {
   buildLaunchAgentPlist,
@@ -17,6 +17,7 @@ import {
   type LaunchAgentDeps,
 } from '../../src/platform/macos/system/background.js';
 import { detectEnvironment } from '../../src/core/env/detect.js';
+import { findExecutableInPath } from '../../src/platform/macos/system/shells.js';
 import { buildDiagnostics } from '../../src/services/diagnostics.js';
 import { createHarness } from '../support/context.js';
 import { runInit } from '../../src/cli/commands/init.js';
@@ -45,6 +46,23 @@ describe('macOS path strategy', () => {
     expect(getDatabasePath()).toBe(join('/tmp/dejavu-portable-root', 'dejavu', 'data', 'dejavu.db'));
     expect(getConfigPath()).toBe(join('/tmp/dejavu-portable-root', 'dejavu', 'config.json'));
     expect(getLogPath()).toBe(join('/tmp/dejavu-portable-root', 'dejavu', 'logs', 'dejavu.jsonl'));
+  });
+
+  it.runIf(process.platform !== 'win32')('deduplicates scan roots that resolve to the same directory', () => {
+    const scanRoot = mkdtempSync(join(tmpdir(), 'dejavu-scan-roots-'));
+    try {
+      const real = join(scanRoot, 'projects');
+      const alias = join(scanRoot, 'linked-projects');
+      const other = join(scanRoot, 'workspace');
+      const missing = join(scanRoot, 'missing');
+      mkdirSync(real);
+      mkdirSync(other);
+      symlinkSync(real, alias);
+      const roots = dedupeScanRootsByFilesystemIdentity([real, alias, other, missing, missing]);
+      expect(roots).toEqual([real, other, missing]);
+    } finally {
+      rmSync(scanRoot, { recursive: true, force: true });
+    }
   });
 
   it.runIf(process.platform === 'darwin')('uses ~/Library/Application Support/dejavu on macOS by default', () => {
@@ -187,6 +205,21 @@ describe.runIf(process.platform === 'darwin')('macOS platform adapter, environme
     expect(existsSync(join(home, 'Library', 'LaunchAgents', `${LAUNCH_AGENT_LABEL}.plist`))).toBe(false);
   });
 
+  it('rejects directory PATH entries when locating shell executables', () => {
+    const bin = mkdtempSync(join(tmpdir(), 'dejavu-shell-path-'));
+    try {
+      mkdirSync(join(bin, 'zsh'));
+      expect(findExecutableInPath('zsh', { PATH: bin })).toBeNull();
+      const real = join(bin, 'bash');
+      writeFileSync(real, '#!/bin/sh\nexit 0\n', { mode: 0o700 });
+      const link = join(bin, 'sh-link');
+      symlinkSync(real, link);
+      expect(findExecutableInPath(link, { PATH: bin })).toBe(link);
+    } finally {
+      rmSync(bin, { recursive: true, force: true });
+    }
+  });
+
   it('loads platform diagnostics into TUI snapshots and renders them without overflow', () => {
     const data = emptySnapshot();
     expect(data.diagnostics.platformFamily).toBe('macos');
@@ -206,6 +239,20 @@ describe.runIf(process.platform === 'darwin')('macOS platform adapter, environme
       expect(rendered).toContain('Background');
       for (const line of rendered.split('\n')) expect(line.length).toBeLessThanOrEqual(width);
     }
+  });
+
+  it('renders all interpretation rows at 120x34 when PRs exist without a commit index', () => {
+    const data = emptySnapshot();
+    data.counts.prs = 2;
+    data.counts.commits = 0;
+    data.counts.fixtureProjects = 0;
+    const layout = computeLayout(120, 34);
+    const rendered = renderToString(React.createElement(Diagnostics, { data, layout }), { columns: 120 });
+    expect(rendered).toContain('Local commit index is empty while GitHub PR data exists');
+    expect(rendered).toContain('DEJAVU diagnostic commands are tagged');
+    expect(rendered).toContain('To remove stale fixtures');
+    const rows = rendered.split('\n');
+    expect(rows.length).toBeLessThanOrEqual(layout.contentHeight);
   });
 
   it('registers background subcommands and reports unsupported no-op status', () => {
@@ -348,15 +395,37 @@ describe('macOS LaunchAgent plist (pure)', () => {
     expect(printCalls).toBeGreaterThan(0);
   });
 
-  it('injects only PATH into the LaunchAgent environment from config options', () => {
+  it('reports a launchd-loaded job even when its plist is absent', () => {
+    const deps: LaunchAgentDeps = {
+      env: process.env,
+      uid: 501,
+      runLaunchctl: (args) => args[0] === 'print'
+        ? { ok: true, output: 'loaded' }
+        : { ok: false, output: 'unknown' },
+    };
+    const status = getLaunchAgentStatus(deps);
+    expect(status.installed).toBe(false);
+    expect(status.loaded).toBe(true);
+    expect(status.detail).toContain('no plist is installed');
+  });
+
+  it('forwards only PATH and the APPDATA data-directory override to the LaunchAgent', () => {
     const config = getLaunchAgentConfig({
       cliPath: join(root, 'cli.js'),
       logPath: join(root, 'logs', 'dejavu.jsonl'),
-      env: { PATH: '/custom/bin:/usr/bin', SECRET_TOKEN: 'not-included' },
+      env: { PATH: '/custom/bin:/usr/bin', APPDATA: '/custom/appdata', SECRET_TOKEN: 'not-included' },
     });
     expect(config.environmentPath).toBe('/custom/bin:/usr/bin');
-    const plist = buildLaunchAgentPlist({ ...config, environmentPath: '/a&b/<bin>:/usr/bin' });
+    expect(config.environmentAppData).toBe('/custom/appdata');
+    const plist = buildLaunchAgentPlist({
+      ...config,
+      environmentPath: '/a&b/<bin>:/usr/bin',
+      environmentAppData: '/a&b/<appdata>',
+    });
+    expect(plist).toContain('<key>PATH</key>');
     expect(plist).toContain('<string>/a&amp;b/&lt;bin&gt;:/usr/bin</string>');
+    expect(plist).toContain('<key>APPDATA</key>');
+    expect(plist).toContain('<string>/a&amp;b/&lt;appdata&gt;</string>');
     expect(plist).not.toContain('not-included');
   });
 });

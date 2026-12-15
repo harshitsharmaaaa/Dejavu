@@ -87,11 +87,29 @@ function latestBranches(db: Db): Map<string, string> {
   return result;
 }
 
-function buildPlatformDiagnostics(environment: DetectedEnvironment | null, lastSyncAt: string | null): PlatformDiagnostics {
+function buildPlatformDiagnostics(
+  environment: DetectedEnvironment | null,
+  lastSyncAt: string | null,
+  probe = true,
+): PlatformDiagnostics {
   const adapter = getPlatformAdapter();
   const capabilities = adapter.capabilities;
-  const shellStatus = adapter.shellIntegration.getStatus();
-  const background = adapter.background.status();
+  // Fallback diagnostics must be probe-free: a failing/hanging shell or
+  // launchctl query inside the error path would turn a recoverable database
+  // error into a crash. `probe` is false only for `emptySnapshot`.
+  const shellPaths = adapter.shellPaths;
+  let shellStatus = {
+    isEnabled: false,
+    isPaused: false,
+    moduleExists: false,
+    checkpointSource: shellPaths.checkpointSource,
+    logPath: shellPaths.logPath,
+  };
+  let background = { installed: false, loaded: false };
+  if (probe) {
+    try { shellStatus = adapter.shellIntegration.getStatus(); } catch { /* keep safe defaults */ }
+    try { background = adapter.background.status(); } catch { /* keep safe defaults */ }
+  }
   const activeShell = environment?.shell || (process.platform === 'darwin' ? activeShellName(process.env) : 'powershell');
   const shells = environment?.shells || [];
   return {
@@ -152,7 +170,7 @@ export function emptySnapshot(): DashboardSnapshot {
     tracking: { isEnabled: false, isPaused: false },
     github: { lastSyncAt: null, hasData: false, isStale: true, syncedPrs: 0, syncedReviews: 0, syncedChecks: 0 },
     health: { database: 'unknown', github: 'unknown', tracking: 'unknown' },
-    diagnostics: buildPlatformDiagnostics(null, null),
+    diagnostics: buildPlatformDiagnostics(null, null, false),
     context: {
       handoff: null, lifecycle: {}, worktreeCount: 0, handoffCount: 0,
       sync: { partial: false, lastSuccessAt: null, pending: 0 }, exclusions: 0,

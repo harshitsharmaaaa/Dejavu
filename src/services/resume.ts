@@ -103,9 +103,13 @@ export function buildResumeSuggestions(
       available: Boolean(powershell), reason: powershell ? undefined : unavailable('Windows PowerShell'), requiresConfirmation: true,
     },
   ];
-  // Single quotes are literal in PowerShell: a path containing $() is not
-  // evaluated. Semicolons work in both PowerShell 7 and Windows PowerShell 5.1.
-  const literalPath = "'" + project.path.replace(/'/g, "''") + "'";
+  // PowerShell treats single quotes literally, so a path containing $() is not
+  // evaluated. POSIX shells need each apostrophe closed, escaped and reopened;
+  // otherwise `/Users/me/O'Reilly` becomes the wrong directory (or fails)
+  // while the following command still runs in the previous directory.
+  const literalPath = windows
+    ? "'" + project.path.replace(/'/g, "''") + "'"
+    : "'" + project.path.replace(/'/g, "'\\''") + "'";
   const suggestedCommand = `cd ${literalPath}; git status --short --branch${details.branch ? `  # observed branch: ${details.branch}` : ''}`;
   actions.push({
     kind: 'copy-command', label: 'Copy a suggested (read-only) command', value: suggestedCommand,
@@ -117,7 +121,9 @@ export function buildResumeSuggestions(
     path: project.path,
     actions,
     suggestedCommand,
-    note: 'Suggestions only. No Git mutation, branch change or stored command is executed automatically. Launch/copy actions are Windows-only in this release; the suggested command is printed for your terminal.',
+    note: windows
+      ? 'Suggestions only. No Git mutation, branch change or stored command is executed automatically. Launch/copy actions are Windows-only in this release; the suggested command is printed for your terminal.'
+      : 'Suggestions only. No Git mutation, branch change or stored command is executed automatically. Launch/copy actions are unavailable on this platform; the suggested command is shell-quoted for macOS zsh/bash and printed for your terminal.',
   };
 }
 

@@ -23,7 +23,16 @@ export function registerShellCommand(program: Command): void {
         }
         return;
       }
-      const result = adapter.shellIntegration.enable();
+      const result = (() => {
+        try {
+          return adapter.shellIntegration.enable();
+        } catch (error) {
+          console.error(`${label} integration could not be enabled: ${(error as Error).message}`);
+          process.exitCode = 1;
+          return null;
+        }
+      })();
+      if (!result) return;
       console.log(`${label} integration enabled.`);
       console.log('Integration files: ' + result.modulePath);
       if (result.changed.length === 0) {
@@ -62,7 +71,13 @@ export function registerShellCommand(program: Command): void {
     .command('resume')
     .description(`Resume ${label} activity tracking.`)
     .action(async () => {
-      adapter.shellIntegration.resume();
+      try {
+        adapter.shellIntegration.resume();
+      } catch (error) {
+        console.error(`${label} tracking could not be resumed: ${(error as Error).message}`);
+        process.exitCode = 1;
+        return;
+      }
       console.log(`${label} tracking RESUMED.`);
       console.log('Terminal commands will now be collected.');
     });

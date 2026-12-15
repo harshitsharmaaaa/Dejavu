@@ -132,7 +132,7 @@ dejavu background status                 # shows installed/loaded state and plis
 dejavu background disable                # unloads and removes the plist
 ```
 
-The LaunchAgent runs as your logged-in user via `launchctl` without `sudo`, root privileges, Full Disk Access or other macOS privacy permissions. The plist includes only your login-shell `PATH` (no other environment variables or secrets) so `node` and tools such as `gh` resolve as expected; it is a plain XML file you can inspect or delete. `background enable` verifies that launchd actually loaded the job; if `launchctl bootstrap` fails it reports the error, exits non-zero and leaves the plist for inspection or later removal with `background disable`. `background disable` verifies the job is no longer loaded and reports failure if launchd still holds it.
+The LaunchAgent runs as your logged-in user via `launchctl` without `sudo`, root privileges, Full Disk Access or other macOS privacy permissions. The plist includes only your login-shell `PATH` and the selected `APPDATA` data-directory override (no other environment variables or secrets) so `node` and tools such as `gh` resolve as expected; it is a plain XML file you can inspect or delete. `background enable` verifies that launchd actually loaded the job; if `launchctl bootstrap` fails it reports the error, exits non-zero and leaves the plist for inspection or later removal with `background disable`. `background disable` verifies the job is no longer loaded and reports failure if launchd still holds it.
 
 ## Dashboard
 
@@ -194,7 +194,7 @@ Diagnostics report database integrity, synchronization freshness, checkpoints, w
 - `dejavu privacy exclude` and `dejavu privacy opt-out` stop future collection before persistence. Existing records are never deleted silently; `dejavu privacy forget <project> --dry-run` previews explicit deletion and `--yes` applies it.
 - macOS shell hooks redact secrets in a generated Node helper before appending to the local JSONL spool, honor exclusions and project opt-outs before writing, and check a pause file on every event. Ingestion redacts again before SQLite persistence.
 - Shell profile changes are marker-guarded, backed up to `<rc>.dejavu-backup`/`<profile>.dejavu-backup` and reversible with `dejavu shell disable`. On macOS, disabling also removes the generated helper/hook files (backups remain) and stops already-open shells immediately via fail-closed config gating; it never writes when config is missing/invalid, tracking is off/disabled, shell integration is off, or tracking is paused.
-- macOS requires no root/sudo, Full Disk Access, Accessibility or Automation permission. The optional LaunchAgent is user-level, explicitly enabled, and its plist forwards only `PATH`.
+- macOS requires no root/sudo, Full Disk Access, Accessibility or Automation permission. The optional LaunchAgent is user-level, explicitly enabled, and its plist forwards only `PATH` and the selected `APPDATA` override.
 - Data lives under `~/Library/Application Support/dejavu` on macOS (and `%APPDATA%\dejavu` on Windows); `APPDATA` can override the location on any platform.
 
 Full details: [docs/PRIVACY.md](docs/PRIVACY.md), [docs/PRIVACY_CONTROL.md](docs/PRIVACY_CONTROL.md), [docs/MACOS_ARCHITECTURE.md](docs/MACOS_ARCHITECTURE.md) and `dejavu privacy`.

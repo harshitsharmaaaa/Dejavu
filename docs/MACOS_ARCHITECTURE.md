@@ -163,12 +163,17 @@ then adds one marker-guarded snippet to the corresponding rc file(s):
 - Zsh: `$ZDOTDIR/.zshrc` or `~/.zshrc` — `preexec` (command with `$PWD`) and
   `precmd` (exit status via `$?`, `$PWD`) hooks chained with `add-zsh-hook`,
   plus `zshexit` session end; existing hooks are preserved.
-- Bash: `~/.bash_profile` if present else `~/.bashrc` (falling back to
-  `~/.bash_profile`) — prepends a `PROMPT_COMMAND` function that records the
-  most recent history entry (from `history 1`) with `$?` and `$PWD`; preserves
-  any existing `PROMPT_COMMAND`. It tracks `_dejavu_last_cwd` at each prompt so
-  command events are attributed to the working directory *before* the command
-  ran (for example `cd sub` is recorded at the old cwd, not `sub`). Bash cannot
+- Bash: patches the first existing login startup file of `~/.bash_profile`,
+  `~/.bash_login` or `~/.profile` (creating `~/.bash_profile` only when none
+  exist), plus `~/.bashrc` for interactive non-login shells — prepends a
+  `PROMPT_COMMAND` function that records the most recent history entry (from
+  `history 1`) with its history number, `$?` and the pre-command `$PWD`;
+  preserves any existing `PROMPT_COMMAND`. The hook script's load guard makes
+  sourcing both files safe. Tracking the history number separately from the
+  text means repeating an identical command still records a new execution. It
+  tracks `_dejavu_last_cwd` at each prompt so command and prompt events are
+  attributed to the working directory *before* the command ran (for example
+  `cd sub` is recorded at the old cwd, not `sub`). Bash cannot
   observe a start timestamp without a `DEBUG` trap; the recorded time is
   completion time, labelled `observed`. Under `HISTCONTROL` settings that skip
   consecutive duplicates (`ignoredups`/`erasedups`) or leading-space commands
@@ -341,7 +346,8 @@ from the adapter plus this environment snapshot.
   shell integration is off, config is missing/invalid, or the pause file
   exists; `dejavu shell disable` also removes generated helper/hook files.
 - LaunchAgent is opt-in, runs as the logged-in user, has no root privileges,
-  forwards only `PATH` (not the full environment), verifies load/unload state,
+  forwards only `PATH` and the selected `APPDATA` override (not the full
+  environment), verifies load/unload state,
   and is removed by `dejavu background disable`.
 - No silent telemetry, no network calls except `gh` commands the existing
   GitHub collector already makes. GitHub credentials remain solely in `gh`'s
@@ -360,7 +366,7 @@ from the adapter plus this environment snapshot.
   generated files, fail-closed helper behavior when disabled/config missing,
   hook helper capture-time redaction/exclusions/pause, interactive Bash
   pre-command cwd and zsh end-to-end execution, LaunchAgent plist
-  generation/PATH-only XML escaping/remove, injected failure paths for
+  generation/PATH-and-APPDATA XML escaping/remove, injected failure paths for
   bootstrap and still-loaded disable, POSIX spool lock recovery and
   multi-process contention/atomic publication, GitHub auth status parsing
   (`@null` regression), shell availability helpers.

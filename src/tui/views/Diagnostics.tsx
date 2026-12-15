@@ -20,13 +20,20 @@ function Row({ label, value, tone = 'secondary' }: { label: string; value: strin
 export function Diagnostics({ data, layout }: { data: DashboardSnapshot; layout: Layout }): React.JSX.Element {
   const width = layout.contentWidth;
   const inner = Math.max(20, width - 2);
-  // Fixed chrome: title, subtitle, marginTop, two panel gaps, divider, footer.
+  // Fixed chrome: title, subtitle, marginTop, the two 1-row gaps between the
+  // three panels, divider and footer.
   const chromeRows = 7;
-  const systemBodyHeight = 10; // 8 diagnostic rows + bottom border + breathing room
-  const dataBodyHeight = 7; // 5 integrity rows + border
+  // A Panel renders one top-border row plus its body. The body height passed
+  // here includes the Panel's own bottom border, so visible text rows are
+  // height - 1. System health renders 8 rows => body 9; Data integrity renders
+  // 5 rows => body 6.
+  const systemBodyHeight = 9;
+  const dataBodyHeight = 6;
+  // Interpretation has up to 3 visible text rows when PRs exist but the local
+  // commit index is empty: body height 4 includes its bottom border.
   const interpretationBodyHeight = Math.max(
-    3,
-    layout.contentHeight - chromeRows - (1 + systemBodyHeight) - (1 + dataBodyHeight) - 2,
+    4,
+    layout.contentHeight - chromeRows - (1 + systemBodyHeight) - (1 + dataBodyHeight) - 1,
   );
   const fixtureTone: Tone = data.counts.fixtureProjects > 0 ? 'warning' : 'success';
 
