@@ -3,7 +3,7 @@ import { existsSync, unlinkSync } from 'fs';
 import { withServices } from '../../services/context.js';
 import { databaseStats, runCleanup } from '../../services/database.js';
 import { PURGE_TABLES } from '../../core/db/store.js';
-import { getShellPaths } from '../../shell/powershell.js';
+import { getPlatformAdapter } from '../../platform/index.js';
 
 /** Commander parser for --days: a positive integer is the only valid value. */
 export function parsePurgeDays(value: string): number {
@@ -18,7 +18,7 @@ export function parsePurgeDays(value: string): number {
 }
 
 function clearSpool(): boolean {
-  const { logPath } = getShellPaths();
+  const { logPath } = getPlatformAdapter().shellPaths;
   if (!existsSync(logPath)) return false;
   try {
     unlinkSync(logPath);
@@ -60,7 +60,7 @@ export function registerPurgeCommand(program: Command): void {
           context.store.purge(null);
           const spoolCleared = clearSpool();
           console.log('Collected activity purged explicitly: ' + PURGE_TABLES.join(', ') + '.');
-          console.log(spoolCleared ? 'Raw PowerShell spool removed.' : 'Raw PowerShell spool was absent or could not be removed.');
+          console.log(spoolCleared ? 'Raw shell spool removed.' : 'Raw shell spool was absent or could not be removed.');
           console.log('Preserved: projects, repositories, config and migration history.');
         }
       });

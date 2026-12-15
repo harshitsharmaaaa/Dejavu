@@ -1,86 +1,94 @@
 import { Command } from 'commander';
-import {
-  disableShellIntegration,
-  enableShellIntegration,
-  getShellStatus,
-  isPowerShellAvailable,
-  pauseShellTracking,
-  resumeShellTracking,
-} from '../../shell/powershell.js';
+import { getPlatformAdapter } from '../../platform/index.js';
 import { openDatabase } from '../../core/db/database.js';
 import { runMigrations } from '../../core/db/migrations.js';
 import { Store } from '../../core/db/store.js';
 import { JsonlEventIngestion } from '../../sources/ingestion.js';
 
 export function registerShellCommand(program: Command): void {
-  const shell = program.command('shell').description('Manage PowerShell integration and activity capture.');
+  const adapter = getPlatformAdapter();
+  const label = adapter.capabilities.shellLabel;
+  const shell = program.command('shell').description(`Manage ${label} integration and activity capture.`);
 
   shell
     .command('enable')
-    .description('Enable PowerShell activity tracking.')
+    .description(`Enable ${label} activity tracking (explicit opt-in).`)
     .action(async () => {
-      if (process.platform !== 'win32' || !isPowerShellAvailable()) {
-        console.log('PowerShell tracking is unavailable on this machine; no profile was changed.');
-        console.log('DEJAVU is Windows-only and requires Windows PowerShell 5.1 or PowerShell 7 for continuous tracking.');
+      if (!adapter.shellIntegration.isAvailable()) {
+        console.log(`${label} tracking is unavailable on this machine; no shell profile was changed.`);
+        if (adapter.capabilities.family === 'windows') {
+          console.log('Windows continuous tracking requires Windows PowerShell 5.1 or PowerShell 7.');
+        } else {
+          console.log('Install zsh, bash or fish to enable continuous shell tracking.');
+        }
         return;
       }
-      const result = enableShellIntegration();
-      console.log('PowerShell integration enabled.');
-      console.log('Module: ' + result.modulePath);
+      const result = adapter.shellIntegration.enable();
+      console.log(`${label} integration enabled.`);
+      console.log('Integration files: ' + result.modulePath);
       if (result.changed.length === 0) {
-        console.log('No PowerShell profiles were changed (already enabled or directories absent).');
+        console.log('No shell profiles were changed (already enabled or directories absent).');
       }
       for (const path of result.changed) {
         console.log('Updated profile: ' + path);
       }
-      console.log('Existing prompt functions and PSReadLine options are preserved by delegation.');
+      if (adapter.capabilities.family === 'windows') {
+        console.log('Existing prompt functions and PSReadLine options are preserved by delegation.');
+      } else {
+        console.log('Existing shell hooks and prompt settings are preserved; edits are marker-guarded and reversible.');
+        console.log('No root access, Full Disk Access or background service is configured.');
+      }
     });
 
   shell
     .command('disable')
-    .description('Disable PowerShell activity tracking.')
+    .description(`Disable ${label} activity tracking and remove profile snippets.`)
     .action(async () => {
-      const changed = disableShellIntegration();
-      console.log('PowerShell integration removed from ' + changed.length + ' profile(s).');
+      const changed = adapter.shellIntegration.disable();
+      console.log(`${label} integration removed from ${changed.length} profile(s).`);
       console.log('Profile backups (.dejavu-backup) remain available.');
     });
 
   shell
     .command('pause')
-    .description('Pause PowerShell activity tracking without uninstalling the module.')
+    .description(`Pause ${label} activity tracking without uninstalling it.`)
     .action(async () => {
-      pauseShellTracking();
-      console.log('PowerShell tracking PAUSED.');
+      adapter.shellIntegration.pause();
+      console.log(`${label} tracking PAUSED.`);
       console.log('New terminal commands will not be collected until resumed.');
     });
 
   shell
     .command('resume')
-    .description('Resume PowerShell activity tracking.')
+    .description(`Resume ${label} activity tracking.`)
     .action(async () => {
-      resumeShellTracking();
-      console.log('PowerShell tracking RESUMED.');
+      adapter.shellIntegration.resume();
+      console.log(`${label} tracking RESUMED.`);
       console.log('Terminal commands will now be collected.');
     });
 
   shell
     .command('status')
-    .description('Show PowerShell tracking and capture status.')
+    .description(`Show ${label} tracking and capture status.`)
     .action(async () => {
-      const status = getShellStatus();
-      console.log('PowerShell Tracking Status:');
+      const status = adapter.shellIntegration.getStatus();
+      console.log(`${label} Tracking Status:`);
       console.log('  Integration active: ' + (status.isEnabled ? 'YES' : 'NO'));
-      console.log('  Tracking paused:    ' + (status.isPaused ? 'YES (paused)' : 'NO (active)'));
-      console.log('  Module exists:      ' + (status.moduleExists ? 'YES' : 'NO'));
-      console.log('  Module path:        ' + status.modulePath);
+      console.log('  Tracking paused:    ' + (!status.isEnabled ? 'NO (integration disabled)' : status.isPaused ? 'YES (paused)' : 'NO (active)'));
+      console.log('  Files exist:        ' + (status.moduleExists ? 'YES' : 'NO'));
+      console.log('  Integration path:   ' + status.modulePath);
       console.log('  Captured log:       ' + status.logPath);
       console.log('  Pause flag:         ' + status.pausePath);
+      console.log('  Checkpoint source:  ' + status.checkpointSource);
       console.log('  Enabled profiles:   ' + (status.enabledProfiles.length > 0 ? status.enabledProfiles.join(', ') : 'none'));
+      if (status.enabledShells.length > 0) {
+        console.log('  Enabled shells:     ' + status.enabledShells.join(', '));
+      }
     });
 
   shell
     .command('ingest')
-    .description('Ingest newly captured PowerShell events into SQLite database.')
+    .description('Ingest newly captured shell events into the SQLite database.')
     .action(async () => {
       const db = openDatabase();
       runMigrations(db);

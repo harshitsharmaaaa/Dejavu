@@ -2,7 +2,7 @@ import { Command } from 'commander';
 import { existsSync, statSync } from 'fs';
 import { withStore } from './storeHelper.js';
 import { detectEnvironment } from '../../core/env/detect.js';
-import { getShellStatus } from '../../shell/powershell.js';
+import { getPlatformAdapter } from '../../platform/index.js';
 import { formatLocalTimestamp } from '../../core/time/time.js';
 
 export function registerStatusCommand(program: Command): void {
@@ -11,24 +11,34 @@ export function registerStatusCommand(program: Command): void {
     .description('Show overall DEJAVU system, database, and tracking status.')
     .action(async () => {
       const env = detectEnvironment();
-      const shellStatus = getShellStatus();
+      const adapter = getPlatformAdapter();
+      const capabilities = adapter.capabilities;
+      const isWindows = capabilities.family === 'windows';
+      const shellStatus = adapter.shellIntegration.getStatus();
 
       console.log('======================================================');
       console.log('  DEJAVU SYSTEM STATUS');
       console.log('======================================================\n');
 
       console.log('ENVIRONMENT');
-      console.log(`  OS:                ${env.os} (${env.osRelease})`);
+      console.log(`  OS:                ${capabilities.displayName} (${env.osRelease})`);
+      console.log(`  Architecture:      ${process.arch}`);
       console.log(`  Node.js:           ${env.nodeVersion}`);
       console.log(`  Terminal:          ${env.terminal}`);
-      console.log(`  PowerShell:        ${env.powershell.version || 'none'} (${env.powershell.edition || 'standard'})`);
+      if (isWindows) {
+        console.log(`  PowerShell:        ${env.powershell.version || 'none'} (${env.powershell.edition || 'standard'})`);
+      } else {
+        const shells = env.shells || [];
+        console.log(`  Active Shell:      ${env.shell}`);
+        console.log(`  Detected Shells:   ${shells.map((shell) => `${shell.name}${shell.available ? '' : ' (missing)'}`).join(', ') || 'unknown'}`);
+      }
       console.log(`  Git CLI:           ${env.gitAvailable ? 'available (' + env.gitVersion + ')' : 'missing'}`);
-      console.log(`  GitHub CLI:        ${env.ghAvailable ? (env.ghAuthenticated ? 'authenticated as @' + env.ghUser : 'unauthenticated') : 'missing'}`);
+      console.log(`  GitHub CLI:        ${env.ghAvailable ? (env.ghAuthenticated ? (env.ghUser ? 'authenticated as @' + env.ghUser : 'authenticated') : 'unauthenticated') : 'missing'}`);
 
       console.log('\nCONTINUOUS TRACKING');
-      console.log(`  PowerShell Hook:   ${shellStatus.isEnabled ? 'ENABLED' : 'DISABLED'}`);
-      console.log(`  Tracking State:    ${shellStatus.isPaused ? 'PAUSED' : 'ACTIVE'}`);
-      console.log(`  Module Installed:  ${shellStatus.moduleExists ? 'YES' : 'NO'} (${shellStatus.modulePath})`);
+      console.log(`  ${capabilities.shellLabel} Hook: ${shellStatus.isEnabled ? 'ENABLED' : 'DISABLED'}`);
+      console.log(`  Tracking State:    ${shellStatus.isEnabled ? (shellStatus.isPaused ? 'PAUSED' : 'ACTIVE') : 'DISABLED'}`);
+      console.log(`  Files Installed:   ${shellStatus.moduleExists ? 'YES' : 'NO'} (${shellStatus.modulePath})`);
       console.log(`  Profiles Patched:  ${shellStatus.enabledProfiles.length > 0 ? shellStatus.enabledProfiles.join(', ') : 'none'}`);
 
       let spoolSize = 0;
@@ -38,7 +48,7 @@ export function registerStatusCommand(program: Command): void {
       console.log(`  Captured Spool:    ${shellStatus.logPath} (${spoolSize} bytes)`);
 
       await withStore((store) => {
-        const cp = store.getIngestionCheckpoint('powershell_jsonl');
+        const cp = store.getIngestionCheckpoint(shellStatus.checkpointSource);
         console.log(`  Spool Ingested:    ${cp ? cp.lastByteOffset + ' bytes (' + cp.lastLine + ' lines)' : 'no checkpoints recorded'}`);
 
         const lastGhSync = store.getSyncMetadata('github_last_sync');

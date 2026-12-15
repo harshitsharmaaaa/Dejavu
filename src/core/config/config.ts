@@ -1,7 +1,6 @@
 import { existsSync, readFileSync, writeFileSync, mkdirSync } from 'fs';
-import { dirname, join } from 'path';
-import { homedir } from 'os';
-import { getConfigPath } from '../paths/paths.js';
+import { dirname } from 'path';
+import { getConfigPath, getDefaultScanRootCandidates } from '../paths/paths.js';
 
 export interface AppConfig {
   scanRoots: string[];
@@ -76,28 +75,18 @@ export function saveConfig(config: AppConfig, path: string = getConfigPath()): v
 }
 
 export function getDefaultScanRoots(): string[] {
-  const home = process.env.USERPROFILE || homedir();
-  const candidates = [
-    join(home, 'Desktop', 'Learning'),
-    join(home, 'Projects'),
-    join(home, 'Development'),
-    join(home, 'source'),
-    join(home, 'repos'),
-    join(home, 'Desktop'),
-    join(home, 'Documents'),
-  ];
-  return candidates.filter((candidate) => existsSync(candidate));
+  return getDefaultScanRootCandidates(process.platform).filter((candidate) => existsSync(candidate));
 }
 
 export const CONFIG_ALLOW_LIST: Record<string, { type: 'boolean' | 'number' | 'string' | 'list'; description: string }> = {
   'tracking.enabled': { type: 'boolean', description: 'Whether continuous tracking is enabled (set only with explicit consent).' },
   'tracking.paused': { type: 'boolean', description: 'Temporarily pause tracking without disabling it.' },
-  'tracking.shellIntegration': { type: 'boolean', description: 'Whether PowerShell profile integration is installed.' },
+  'tracking.shellIntegration': { type: 'boolean', description: 'Whether shell integration (PowerShell on Windows, Zsh/Bash/Fish hooks on macOS) is installed.' },
   'tracking.fileMonitoring': { type: 'boolean', description: 'Whether recursive file monitoring is enabled.' },
   'tracking.commandRedaction': { type: 'boolean', description: 'Whether secrets are redacted before storage and export.' },
   'github.autoSync': { type: 'boolean', description: 'Whether GitHub synchronization runs during init/sync.' },
   'github.syncIntervalHours': { type: 'number', description: 'Freshness threshold for GitHub data (hours).' },
-  'history.importOnInit': { type: 'boolean', description: 'Whether PSReadLine history import runs during init.' },
+  'history.importOnInit': { type: 'boolean', description: 'Whether native shell history import (PSReadLine on Windows, Zsh/Bash/Fish on macOS) runs during init.' },
   'retention.commandsDays': { type: 'number', description: 'Retention window for terminal commands (null = keep forever).' },
   'retention.fileEventsDays': { type: 'number', description: 'Retention window for file events.' },
   'retention.activityEventsDays': { type: 'number', description: 'Retention window for activity events.' },

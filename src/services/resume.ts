@@ -75,7 +75,7 @@ export function buildResumeSuggestions(
   const powershell = windows ? findOnPath('powershell.exe') : null;
   const code = findVsCode();
   const pathExists = existsSync(project.path);
-  const unavailable = (what: string) => windows ? `${what} not found` : 'Windows-only action';
+  const unavailable = (what: string) => windows ? `${what} not found` : 'Unsupported on this platform (launch/copy actions are Windows-only)';
 
   const actions: ResumeAction[] = [
     {
@@ -117,7 +117,7 @@ export function buildResumeSuggestions(
     path: project.path,
     actions,
     suggestedCommand,
-    note: 'Suggestions only. No Git mutation, branch change or stored command is executed automatically. Windows-only actions require the corresponding executable.',
+    note: 'Suggestions only. No Git mutation, branch change or stored command is executed automatically. Launch/copy actions are Windows-only in this release; the suggested command is printed for your terminal.',
   };
 }
 

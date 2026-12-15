@@ -20,7 +20,14 @@ function Row({ label, value, tone = 'secondary' }: { label: string; value: strin
 export function Diagnostics({ data, layout }: { data: DashboardSnapshot; layout: Layout }): React.JSX.Element {
   const width = layout.contentWidth;
   const inner = Math.max(20, width - 2);
-  const panelHeight = Math.max(5, Math.floor((layout.contentHeight - 10) / 3));
+  // Fixed chrome: title, subtitle, marginTop, two panel gaps, divider, footer.
+  const chromeRows = 7;
+  const systemBodyHeight = 10; // 8 diagnostic rows + bottom border + breathing room
+  const dataBodyHeight = 7; // 5 integrity rows + border
+  const interpretationBodyHeight = Math.max(
+    3,
+    layout.contentHeight - chromeRows - (1 + systemBodyHeight) - (1 + dataBodyHeight) - 2,
+  );
   const fixtureTone: Tone = data.counts.fixtureProjects > 0 ? 'warning' : 'success';
 
   return (
@@ -32,17 +39,18 @@ export function Diagnostics({ data, layout }: { data: DashboardSnapshot; layout:
       <Text color={palette.textFaint}>This view never deletes data. Cleanup requires an explicit command and backup.</Text>
 
       <Box flexDirection="column" gap={1} marginTop={1}>
-        <Panel title="System health" width={inner} height={panelHeight} tone="primary">
-          <Row label="Database" value={data.health.database} tone={data.health.database === 'ok' ? 'success' : 'error'} />
-          <Row label="GitHub sync" value={data.github.lastSyncAt ? relativeTime(data.github.lastSyncAt) : 'never'} tone={data.github.isStale ? 'warning' : 'success'} />
-          <Row label="Tracking" value={data.tracking.isEnabled ? (data.tracking.isPaused ? 'paused' : 'active') : 'disabled'} tone={data.tracking.isPaused ? 'warning' : 'secondary'} />
-          <Row label="Snapshotted at" value={relativeTime(data.generatedAt)} />
-          <Row label="Sync checkpoints" value={data.context.sync.partial ? 'partial — incomplete work' : data.context.sync.pending > 0 ? `${data.context.sync.pending} pending` : 'no partial checkpoint'} tone={data.context.sync.partial ? 'warning' : 'success'} />
-          <Row label="Last sync success" value={data.context.sync.lastSuccessAt ? relativeTime(data.context.sync.lastSuccessAt) : 'never recorded'} />
-          <Row label="Worktrees / handoffs" value={`${data.context.worktreeCount} / ${data.context.handoffCount}`} />
+        <Panel title="System health" width={inner} height={systemBodyHeight} tone="primary">
+          <Row label="OS / architecture" value={`${data.diagnostics.os}${data.diagnostics.osRelease ? ' ' + data.diagnostics.osRelease : ''} · ${data.diagnostics.architecture}`} />
+          <Row label="Shell" value={`${data.diagnostics.activeShell} · ${data.diagnostics.shellLabel}${data.diagnostics.shells.length > 0 ? ' · ' + data.diagnostics.shells.filter((s) => s.available).map((s) => s.name).join('/') : ''}`} />
+          <Row label="Collector health" value={`${data.diagnostics.collector.hooksInstalled ? 'installed' : 'not installed'} · spool ${data.diagnostics.collector.spoolPresent ? 'present' : 'empty/absent'}${data.health.tracking === 'ok' ? ' · active' : data.health.tracking === 'warning' ? ' · paused' : ' · idle'}`} tone={data.diagnostics.shellIntegration.paused ? 'warning' : 'success'} />
+          <Row label="Tracker" value={`${data.diagnostics.shellIntegration.checkpointSource} · ${data.diagnostics.shellIntegration.enabled ? (data.diagnostics.shellIntegration.paused ? 'paused' : 'active') : 'disabled'}`} tone={data.diagnostics.shellIntegration.paused ? 'warning' : 'secondary'} />
+          <Row label="GitHub connection" value={`${data.diagnostics.github.cliAvailable ? (data.diagnostics.github.authenticated ? 'gh authenticated' : 'gh unauthenticated') : 'gh not installed'} · last sync ${data.diagnostics.lastSyncAt ? relativeTime(data.diagnostics.lastSyncAt) : 'never'}`} tone={data.diagnostics.github.authenticated ? 'success' : 'warning'} />
+          <Row label="Permissions" value={`${data.diagnostics.permissions.requiresRoot ? 'elevated' : 'user-only'} · ${data.diagnostics.permissions.requiresFullDiskAccess ? 'Full Disk Access' : 'no root/FDA required'}`} tone="success" />
+          <Row label="Background service" value={data.diagnostics.collector.backgroundInstalled ? (data.diagnostics.collector.backgroundLoaded ? 'LaunchAgent loaded' : 'installed, not loaded') : 'not installed (optional)'} />
+          <Row label="Database" value={`${data.health.database} · ${data.counts.events} events · snapshot ${relativeTime(data.generatedAt)}`} tone={data.health.database === 'ok' ? 'success' : 'error'} />
         </Panel>
 
-        <Panel title="Data integrity" width={inner} height={panelHeight} tone="warning">
+        <Panel title="Data integrity" width={inner} height={dataBodyHeight} tone="warning">
           <Row label="Genuine projects" value={String(data.counts.projects)} tone={data.counts.projects > 0 ? 'success' : 'warning'} />
           <Row label="Test fixtures" value={String(data.counts.fixtureProjects)} tone={fixtureTone} />
           <Row label="Indexed commits" value={data.counts.commits > 0 ? String(data.counts.commits) : '0 - git history not indexed'} tone={data.counts.commits > 0 ? 'success' : 'warning'} />
@@ -50,7 +58,7 @@ export function Diagnostics({ data, layout }: { data: DashboardSnapshot; layout:
           <Row label="Events / commands" value={`${data.counts.events} / ${data.counts.commands}`} />
         </Panel>
 
-        <Panel title="Interpretation" width={inner} height={panelHeight} tone="secondary">
+        <Panel title="Interpretation" width={inner} height={interpretationBodyHeight} tone="secondary">
           {data.counts.fixtureProjects > 0 && (
             <Text color={palette.warning} wrap="truncate-end">
               Generated test repositories are detected in storage. They are excluded from Projects and Search as user projects.

@@ -1,18 +1,18 @@
-# DEJAVU v0.4.0
+# DEJAVU v0.5.0
 
-**Local-first developer activity intelligence for Windows.**
+**Local-first developer activity intelligence for Windows and macOS.**
 
 DEJAVU is your developer memory. It reconstructs, organizes and connects your terminal sessions, projects, Git activity and GitHub pull requests so you can answer: *what was I working on, what is the current state, what changed while I was away, and where should I continue?*
 
-Version 0.4 adds **context intelligence**: deterministic, explainable contextual handoffs, project lifecycle states, Git worktree and branch intelligence, a fuller privacy control center, and accurate synchronization status. It remains local-first, privacy-conscious and usable without any AI API.
+Version 0.5 adds **native macOS support** for Apple Silicon (arm64) and Intel (x64): Zsh, Bash and Fish history import, opt-in shell hooks, an optional user-level LaunchAgent, platform diagnostics and the same SQLite schema, CLI and dashboard views. Windows behavior, PowerShell integration, PSReadLine import and database compatibility are preserved. v0.4 introduced context intelligence — deterministic, explainable contextual handoffs, project lifecycle states, Git worktree and branch intelligence, a fuller privacy control center, and accurate synchronization status. DEJAVU remains local-first, privacy-conscious and usable without any AI API.
 
 It runs entirely on your machine. No cloud telemetry, no analytics, no AI API, no stored GitHub tokens.
 
 ## Product preview
 
-![DEJAVU v0.4.0 dashboard](docs/images/dashboard-v0.4.0.png)
+![DEJAVU dashboard](docs/images/dashboard-v0.4.0.png)
 
-The full-screen dashboard brings local projects, Git history, GitHub signals, terminal sessions, handoff context and attention items into one readable workspace.
+The full-screen dashboard brings local projects, Git history, GitHub signals, terminal sessions, handoff context and attention items into one readable workspace. Screenshots in this README are genuine v0.4.0 captures; v0.5 preserves all views and adds platform diagnostics.
 
 ## Why it exists
 
@@ -20,19 +20,31 @@ Terminal history, Git history and GitHub notifications live in separate places. 
 
 ## Requirements
 
-- **Windows 10/11 x64 only.** Linux, macOS, ARM64, Bash, Zsh and other platforms are not supported; the CLI fails early with an explicit message.
+- **Windows 10/11 x64** or **macOS on Apple Silicon (arm64) or Intel (x64)**. Linux and Windows ARM64 are not supported; the CLI fails early with an explicit message before loading native modules, creating data or editing profiles. npm metadata uses independent `os`/`cpu` allowlists, so Windows ARM64 installs may be accepted by npm and then rejected by the CLI (Linux is rejected at install).
 - Node.js 22 or newer (install once from nodejs.org; npm is bundled with Node.js)
 
 Everything else is optional and detected automatically:
 
-- Git for Windows — enables repository, branch and commit indexing. DEJAVU still runs without it.
-- GitHub CLI (`gh`) — enables PR synchronization only when installed **and** authenticated (`gh auth login`).
-- Windows PowerShell 5.1 or PowerShell 7 — enables opt-in continuous terminal tracking. Both ship with Windows; PowerShell 7 is not required.
+- Git — Git for Windows on Windows, or Xcode Command Line Tools/Homebrew `git` on macOS. Enables repository, branch and commit indexing; DEJAVU still runs without it.
+- GitHub CLI (`gh`) — enables PR synchronization only when installed **and** authenticated (`gh auth login`). DEJAVU reuses your existing `gh` session and never stores credentials.
+- Shell integration:
+  - **Windows:** Windows PowerShell 5.1 or PowerShell 7 (both ship with Windows; PowerShell 7 is not required).
+  - **macOS:** Zsh, Bash or Fish for opt-in continuous tracking. Native history files are imported during `init` even without installing hooks. Zsh is the macOS default; Fish is optional.
 - An interactive terminal — required only for the full-screen dashboard; all CLI commands work in non-TTY sessions.
 
-No compiler, Python, Visual Studio Build Tools, global TypeScript, local development repository or prebuilt database is needed. `better-sqlite3` installs a Windows prebuilt addon automatically; DEJAVU has no install script and never compiles native code at install time.
+No compiler, Python, Visual Studio Build Tools, Xcode, global TypeScript, local development repository or prebuilt database is needed. `better-sqlite3` ships N-API prebuilds for Windows x64, macOS arm64 and macOS x64 inside its npm package; DEJAVU has no install script and never compiles native code at install time.
 
 ## Installation
+
+macOS (Zsh/Bash):
+
+```bash
+npm install -g dejavu-terminal
+dejavu --version
+dejavu init
+```
+
+Windows (PowerShell):
 
 ```powershell
 npm install -g dejavu-terminal
@@ -42,24 +54,32 @@ dejavu init
 
 From a source checkout:
 
-```powershell
-npm ci
+```bash
+npm ci --ignore-scripts
 npm run build
 node dist/index.js init
 ```
+
+(On Windows the same `npm ci --ignore-scripts` command works in PowerShell/cmd; no compiler is required.)
 
 ## Initialization
 
 `dejavu init` walks through environment detection, explains exactly what continuous tracking collects, and asks for explicit consent before enabling shell integration. It then:
 
 1. Initializes the SQLite database and applies numbered migrations.
-2. Imports PSReadLine history (timestamps labelled **inferred** — never presented as exact).
+2. Imports native shell history (PSReadLine on Windows; Zsh, Bash and Fish history on macOS). Timestamps are labelled **observed** only when the shell history format recorded them, otherwise **inferred** — never presented as exact.
 3. Discovers projects under configured scan roots.
 4. Indexes Git branches and commits with read-only commands.
 5. Synchronizes PRs, reviews and CI checks through the authenticated `gh` CLI.
-6. Configures tracking only if you opt in (marker-guarded, reversible PowerShell profile edits).
+6. Configures tracking only if you opt in (marker-guarded, reversible PowerShell profile edits on Windows; marker-guarded, backed-up Zsh/Bash/Fish hook snippets on macOS).
 
-Safe non-interactive form:
+On macOS, `dejavu init` never installs a background launch agent. The optional LaunchAgent is only created by the explicit `dejavu background enable` command.
+
+Safe non-interactive forms:
+
+```bash
+dejavu init --non-interactive --scan-root ~/Developer --skip-github --skip-shell --skip-history
+```
 
 ```powershell
 dejavu init --non-interactive --scan-root C:\dev --skip-github --skip-shell --skip-history
@@ -67,7 +87,7 @@ dejavu init --non-interactive --scan-root C:\dev --skip-github --skip-shell --sk
 
 ## Main commands
 
-```powershell
+```bash
 dejavu                         # full-screen interactive dashboard (TTY only)
 dejavu briefing                # daily developer briefing
 dejavu briefing --weekly       # weekly briefing
@@ -96,9 +116,23 @@ dejavu cleanup --dry-run       # retention preview
 dejavu db stats                # database statistics
 dejavu backup                  # WAL-safe backup
 dejavu doctor                  # diagnostics
+dejavu shell enable|disable|pause|resume|status|ingest  # shell tracking
+dejavu background enable|disable|status                 # optional macOS LaunchAgent (no-op text on Windows)
 ```
 
 See [docs/CLI_REFERENCE.md](docs/CLI_REFERENCE.md) for all commands and options.
+
+### macOS background service (optional)
+
+DEJAVU never schedules background work by default. If you want periodic local sync on macOS, opt in explicitly:
+
+```bash
+dejavu background enable --interval 60   # writes ~/Library/LaunchAgents/dev.dejavu.sync.plist and loads it for your user
+dejavu background status                 # shows installed/loaded state and plist path
+dejavu background disable                # unloads and removes the plist
+```
+
+The LaunchAgent runs as your logged-in user via `launchctl` without `sudo`, root privileges, Full Disk Access or other macOS privacy permissions. The plist includes only your login-shell `PATH` (no other environment variables or secrets) so `node` and tools such as `gh` resolve as expected; it is a plain XML file you can inspect or delete. `background enable` verifies that launchd actually loaded the job; if `launchctl bootstrap` fails it reports the error, exits non-zero and leaves the plist for inspection or later removal with `background disable`. `background disable` verifies the job is no longer loaded and reports failure if launchd still holds it.
 
 ## Dashboard
 
@@ -106,12 +140,11 @@ See [docs/CLI_REFERENCE.md](docs/CLI_REFERENCE.md) for all commands and options.
 
 Views: Overview, Projects, Git, Pull Requests, Timeline, Search, Sessions, Briefing, Attention, Contributions, Privacy, Database, Settings, Diagnostics.
 
-v0.4 enriches existing views without adding new sidebar entries: Overview shows the latest handoff and worktree count; Projects show lifecycle state; Briefing includes continuation steps; Privacy shows actual collection configuration and exclusions; Diagnostics show sync checkpoint health. Navigation digits and responsive width behaviour are unchanged.
-
+v0.4 enriches existing views without adding new sidebar entries: Overview shows the latest handoff and worktree count; Projects show lifecycle state; Briefing includes continuation steps; Privacy shows actual collection configuration and exclusions; Diagnostics show sync checkpoint health. v0.5's Diagnostics view additionally reports OS/architecture, active and detected shells, collector health (hooks, spool, checkpoint source), GitHub connection and last sync, permission model (user-only, no root/Full Disk Access), and optional background service state. Navigation digits and responsive width behaviour are unchanged.
 
 ## Screenshots / product tour
 
-These are genuine captures of the v0.4.0 Ink terminal interface using an isolated local demo workspace. They show the current shell, navigation, data density and privacy boundaries.
+These are genuine captures of the v0.4.0 Ink terminal interface using an isolated local demo workspace. They show the shell, navigation, data density and privacy boundaries; v0.5 keeps the same layout with platform-aware labels.
 
 ### Activity and project context
 
@@ -155,13 +188,16 @@ Diagnostics report database integrity, synchronization freshness, checkpoints, w
 
 - Terminal **output** is never collected; only command text (redacted) and working directory.
 - File contents are never collected; only paths and change types when monitoring is explicitly enabled.
-- GitHub tokens are never stored; synchronization uses the `gh` CLI.
+- GitHub tokens are never stored; synchronization uses the `gh` CLI and its existing authentication store (macOS Keychain on macOS).
 - Exclusions, redaction and retention are configurable via `dejavu config`.
 - `dejavu privacy preview` reports actual collectors and settings; `dejavu privacy audit` scans stored records for suspected secrets without printing them.
 - `dejavu privacy exclude` and `dejavu privacy opt-out` stop future collection before persistence. Existing records are never deleted silently; `dejavu privacy forget <project> --dry-run` previews explicit deletion and `--yes` applies it.
-- Shell profile changes are marker-guarded, backed up and reversible with `dejavu shell disable`.
+- macOS shell hooks redact secrets in a generated Node helper before appending to the local JSONL spool, honor exclusions and project opt-outs before writing, and check a pause file on every event. Ingestion redacts again before SQLite persistence.
+- Shell profile changes are marker-guarded, backed up to `<rc>.dejavu-backup`/`<profile>.dejavu-backup` and reversible with `dejavu shell disable`. On macOS, disabling also removes the generated helper/hook files (backups remain) and stops already-open shells immediately via fail-closed config gating; it never writes when config is missing/invalid, tracking is off/disabled, shell integration is off, or tracking is paused.
+- macOS requires no root/sudo, Full Disk Access, Accessibility or Automation permission. The optional LaunchAgent is user-level, explicitly enabled, and its plist forwards only `PATH`.
+- Data lives under `~/Library/Application Support/dejavu` on macOS (and `%APPDATA%\dejavu` on Windows); `APPDATA` can override the location on any platform.
 
-Full details: [docs/PRIVACY.md](docs/PRIVACY.md), [docs/PRIVACY_CONTROL.md](docs/PRIVACY_CONTROL.md) and `dejavu privacy`.
+Full details: [docs/PRIVACY.md](docs/PRIVACY.md), [docs/PRIVACY_CONTROL.md](docs/PRIVACY_CONTROL.md), [docs/MACOS_ARCHITECTURE.md](docs/MACOS_ARCHITECTURE.md) and `dejavu privacy`.
 
 ## Context intelligence in v0.4
 
@@ -178,10 +214,17 @@ See [docs/HANDOFF.md](docs/HANDOFF.md), [docs/PROJECT_LIFECYCLE.md](docs/PROJECT
 - GitHub context requires an authenticated GitHub CLI and a synchronized local repository identity; branch names alone never associate a PR.
 - Lifecycle thresholds are intentionally simple; no task-level inference or productivity scoring is performed.
 - Linked worktrees are discovered only for repositories already indexed locally; a repository with no Git metadata is reported as unavailable.
-- Full-screen dashboard requires an interactive Windows terminal; CLI commands work in non-TTY sessions.
+- Native shell history does not record working directory or exit status; imported historical commands leave those fields empty instead of fabricating values. Bash timestamps are observed only when the history file contains `#<epoch>` lines; otherwise file mtime is used and labelled inferred. Live Bash hook timestamps are completion-time `observed`; commands skipped/deduplicated by `HISTCONTROL` (`ignoredups`, `erasedups`, `ignorespace`, `ignoreboth`) may be missing or delayed in the live stream. Live Bash/macOS hooks attribute commands to the pre-command working directory.
+- Fish is not installed by default on macOS; its history file is still imported when present, and hook integration is only offered/configured for shells present or explicitly requested. Fish hook syntax/execution is tested when `fish` is available.
+- macOS shell hooks invoke Node from the interactive shell environment; keep `node` available on your login shell `PATH` for prospective capture.
+- The LaunchAgent depends on a logged-in GUI launchd session; in restricted/headless environments `launchctl bootstrap` may fail and the command reports that honestly instead of claiming success.
+- `.dejavu-backup` files are intentionally retained after `shell disable` for rollback/inspection; remove them manually if you do not want them kept. A shell rc file that did not exist before `shell enable` is left as an empty file after `shell disable` rather than deleted, and a pre-existing rc file without a trailing newline keeps a trailing newline afterwards.
+- On case-sensitive APFS volumes, path matching remains conservative (normalized lowercase comparison), matching the Windows behavior.
+- Full-screen dashboard requires an interactive terminal (Windows Terminal/PowerShell on Windows; Terminal.app, iTerm2 or another TTY-capable terminal on macOS); CLI commands work in non-TTY sessions.
 
 ## Documentation
 
+- [macOS architecture and compatibility audit](docs/MACOS_ARCHITECTURE.md) · [v0.5.0 release notes](docs/RELEASE_NOTES_v0.5.0.md)
 - [v0.4 implementation plan](docs/v0.4-implementation-plan.md) · [Handoff](docs/HANDOFF.md) · [Lifecycle](docs/PROJECT_LIFECYCLE.md) · [Worktrees](docs/WORKTREES.md) · [Privacy control](docs/PRIVACY_CONTROL.md)
 - [v0.3 plan](docs/V0.3_PLAN.md) and [v0.3 architecture](docs/V0.3_ARCHITECTURE.md)
 - [Briefing](docs/BRIEFING.md) · [Project recall](docs/PROJECT_RECALL.md) · [Attention](docs/ATTENTION.md)
@@ -191,16 +234,26 @@ See [docs/HANDOFF.md](docs/HANDOFF.md), [docs/PROJECT_LIFECYCLE.md](docs/PROJECT
 
 ## Troubleshooting
 
-Run `dejavu doctor`. It reports healthy / warning / error / not-configured / unknown with actionable suggestions and a secret-leak check. See [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md).
+Run `dejavu doctor`. It reports healthy / warning / error / not-configured / unknown with actionable suggestions and a secret-leak check. On macOS, `dejavu doctor` reports OS/architecture, active shell, shell integration state, collector health, GitHub connection, optional background agent state, and confirms that no root or Full Disk Access permissions are required. See [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md).
 
 ## Uninstallation
 
-```powershell
-dejavu shell disable            # removes marker-guarded profile patches (reversible)
+macOS (Zsh/Bash):
+
+```bash
+dejavu background disable        # unloads and removes the optional LaunchAgent plist if installed
+dejavu shell disable             # removes marker-guarded hook snippets and generated hook files (backups remain)
 npm uninstall -g dejavu-terminal
 ```
 
-The local database and config remain in `%APPDATA%\dejavu`. Remove that directory only after exporting a backup if you want to keep your history.
+Windows (PowerShell):
+
+```powershell
+dejavu shell disable             # removes marker-guarded profile patches (reversible)
+npm uninstall -g dejavu-terminal
+```
+
+The local database and config remain in `~/Library/Application Support/dejavu` on macOS or `%APPDATA%\dejavu` on Windows. Remove that directory only after exporting a backup if you want to keep your history.
 
 ## License
 

@@ -58,7 +58,8 @@
 | `backup [--output]` / `restore <file> [--yes]` | Backup and validated restore |
 | `doctor [--verbose]` | Diagnostics; `--verbose` adds sync status and privacy preview |
 | `init [--non-interactive --scan-root --skip-github --skip-shell --skip-history --enable-shell]` | Onboarding |
-| `shell enable\|disable\|pause\|resume\|status\|ingest` | Shell tracking |
+| `shell enable\|disable\|pause\|resume\|status\|ingest` | Shell tracking (PowerShell integration on Windows; opt-in Zsh/Bash/Fish hooks on macOS) |
+| `background enable [--interval <minutes>]\|disable\|status` | Optional macOS LaunchAgent for scheduled local sync (never installed automatically; verifies load/unload state and exits non-zero on failure; no-op text on Windows) |
 | `purge [--days] [--dry-run] [--yes]` | Explicit hard purge; requires `--yes` |
 
 ## v0.4 examples (PowerShell)

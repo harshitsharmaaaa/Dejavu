@@ -191,6 +191,31 @@ export interface ContextIntelligence {
   exclusions: number;
 }
 
+export interface PlatformDiagnostics {
+  os: string;
+  osRelease: string;
+  architecture: string;
+  platformFamily: string;
+  activeShell: string;
+  shellLabel: string;
+  shells: Array<{ name: string; available: boolean; active: boolean }>;
+  shellIntegration: { enabled: boolean; paused: boolean; hooksInstalled: boolean; checkpointSource: string };
+  collector: {
+    checkpointSource: string;
+    spoolPresent: boolean;
+    hooksInstalled: boolean;
+    backgroundInstalled: boolean;
+    backgroundLoaded: boolean;
+  };
+  github: { cliAvailable: boolean; authenticated: boolean; lastSyncAt: string | null };
+  permissions: {
+    requiresRoot: boolean;
+    requiresFullDiskAccess: boolean;
+    dataDirectory: string;
+  };
+  lastSyncAt: string | null;
+}
+
 export interface DashboardSnapshot {
   generatedAt: string;
   dbPath: string;
@@ -216,6 +241,7 @@ export interface DashboardSnapshot {
     syncedChecks: number;
   };
   health: { database: HealthState; github: HealthState; tracking: HealthState };
+  diagnostics: PlatformDiagnostics;
   context: ContextIntelligence;
 }
 

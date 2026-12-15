@@ -27,7 +27,7 @@ export function registerSyncCommand(program: Command): void {
     .description('Synchronize data across Git, GitHub, and terminal spools.')
     .option('--github', 'Synchronize GitHub pull requests, reviews, and CI checks.')
     .option('--git', 'Re-index local Git repositories for new branches and commits.')
-    .option('--ingest', 'Ingest pending PowerShell terminal events from spool.')
+    .option('--ingest', 'Ingest pending terminal events from the shell spool.')
     .option('--all', 'Run full synchronization across all sources (default).')
     .option('--status', 'Show synchronization health without running a synchronization.')
     .action(async (options: SyncOptions) => {
@@ -46,7 +46,7 @@ export function registerSyncCommand(program: Command): void {
 
       let gitRepositoriesWithErrors = 0;
       await withStore(async (store) => {
-        // 1. Ingest PowerShell events
+        // 1. Ingest pending shell spool events
         if (doIngest) {
           console.log('[1] Ingesting terminal events from spool...');
           const ingestion = new JsonlEventIngestion();

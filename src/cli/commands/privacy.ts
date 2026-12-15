@@ -98,7 +98,7 @@ export function registerPrivacyCommands(program: Command): void {
       const config = loadConfig();
       console.log('EXCLUSIONS');
       for (const item of config.exclusions) console.log('  ' + item);
-      console.log('Patterns are case-insensitive Windows directory names or forward/backslash-normalized path prefixes.');
+      console.log('Patterns are case-insensitive directory names or forward/backslash-normalized path prefixes.');
       console.log('Exclusions are applied before persistence; existing records are not deleted.');
     });
 

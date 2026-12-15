@@ -1,0 +1,89 @@
+/** macOS shell integration adapter (Zsh, Bash, Fish hooks). */
+
+import { existsSync } from 'fs';
+import type {
+  ShellIntegrationResult,
+  ShellIntegrationStatus,
+} from '../../types.js';
+import {
+  disableMacShellHooks,
+  enableMacShellHooks,
+  getEnabledMacRcProfiles,
+  getMacShellPaths,
+  hookFilesExist,
+  isMacShellTrackingPaused,
+  MACOS_CHECKPOINT_SOURCE,
+  pauseMacShellTracking,
+  resumeMacShellTracking,
+} from './hooks.js';
+import { isAnyMacShellAvailable } from '../system/shells.js';
+import { loadConfig } from '../../../core/config/config.js';
+
+function shellForRcPath(path: string): string {
+  if (path.includes('/.config/fish/') || path.endsWith('/fish/config.fish')) return 'fish';
+  if (path.endsWith('.zshrc') || path.includes('/.zsh')) return 'zsh';
+  if (path.endsWith('.bashrc') || path.endsWith('.bash_profile') || path.includes('.bash')) return 'bash';
+  return 'shell';
+}
+
+export function getMacShellStatus(): ShellIntegrationStatus {
+  const paths = getMacShellPaths();
+  const enabledProfiles = getEnabledMacRcProfiles();
+  const enabledShells = Array.from(new Set(enabledProfiles.map(shellForRcPath)));
+  const config = loadConfig();
+  const isEnabled = enabledProfiles.length > 0 || config.tracking.enabled;
+  const isPaused = isMacShellTrackingPaused();
+  return {
+    platform: 'darwin',
+    shellLabel: 'Zsh / Bash / Fish',
+    isEnabled,
+    isPaused,
+    moduleExists: hookFilesExist(paths),
+    modulePath: paths.hooksDir,
+    logPath: paths.logPath,
+    pausePath: paths.pausePath,
+    enabledProfiles,
+    enabledShells,
+    checkpointSource: MACOS_CHECKPOINT_SOURCE,
+  };
+}
+
+export function isMacShellIntegrationAvailable(): boolean {
+  return isAnyMacShellAvailable();
+}
+
+export function enableMacShellIntegration(options: { shells?: string[] } = {}): ShellIntegrationResult {
+  return enableMacShellHooks(options);
+}
+
+export function disableMacShellIntegration(): string[] {
+  return disableMacShellHooks();
+}
+
+export function pauseMacShellIntegration(): void {
+  pauseMacShellTracking();
+}
+
+export function resumeMacShellIntegration(): void {
+  resumeMacShellTracking();
+}
+
+export function macShellPathsForAdapter(): {
+  modulePath: string;
+  logPath: string;
+  pausePath: string;
+  checkpointSource: string;
+} {
+  const paths = getMacShellPaths();
+  return {
+    modulePath: paths.hooksDir,
+    logPath: paths.logPath,
+    pausePath: paths.pausePath,
+    checkpointSource: MACOS_CHECKPOINT_SOURCE,
+  };
+}
+
+// Keep imports referenced when hooks exist on disk check is used externally.
+export function macHookFilesPresent(): boolean {
+  return hookFilesExist() || existsSync(getMacShellPaths().helperPath);
+}

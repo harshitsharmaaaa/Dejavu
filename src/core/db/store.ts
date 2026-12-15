@@ -287,7 +287,7 @@ export class Store {
     // Ensure session exists
     const existingSession = this.db.prepare('SELECT id FROM sessions WHERE id = ?').get(sessionId);
     if (!existingSession) {
-      this.upsertSession(sessionId, 'powershell', utc(event.executedAt) || event.executedAt);
+      this.upsertSession(sessionId, event.shell || 'powershell', utc(event.executedAt) || event.executedAt);
     }
 
     // Re-importing the same command must not inflate session command counts.

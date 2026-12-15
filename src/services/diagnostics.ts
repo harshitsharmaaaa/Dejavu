@@ -1,9 +1,11 @@
 /** Actionable diagnostics with explicit, honest status vocabulary. */
 
 import { accessSync, constants, existsSync } from 'fs';
+import { dirname } from 'path';
 import type { ServiceContext } from './context.js';
 import { detectEnvironment } from '../core/env/detect.js';
-import { getShellStatus } from '../shell/powershell.js';
+import { getPlatformAdapter } from '../platform/index.js';
+import { checkPlatform } from '../core/platform.js';
 import { loadConfig } from '../core/config/config.js';
 import { classifyFreshness } from './time.js';
 import { checkIntegrity } from './database.js';
@@ -26,36 +28,76 @@ export interface DiagnosticsReport {
   secretLeakCheck: 'passed' | 'failed';
 }
 
-
 export function buildDiagnostics(context: ServiceContext | null = null, openError?: string): DiagnosticsReport {
   const checks: DiagnosticCheck[] = [];
   const env = detectEnvironment();
+  const adapter = getPlatformAdapter();
+  const capabilities = adapter.capabilities;
   const config = loadConfig();
-  const shellStatus = getShellStatus();
+  const shellStatus = adapter.shellIntegration.getStatus();
   const add = (name: string, status: DiagnosticStatus, detail: string, suggestion: string | null = null): void => {
     checks.push({ name, status, detail, suggestion });
   };
   const now = context?.now || new Date();
+  const isWindows = capabilities.family === 'windows';
 
   const nodeMajor = parseInt(process.versions.node.split('.')[0], 10);
   add('Node.js runtime', nodeMajor >= 22 ? 'healthy' : 'error',
     `v${process.versions.node} (requires >= 22)`, nodeMajor >= 22 ? null : 'Install Node.js 22 or newer.');
-  add('Operating system', env.isWindows ? 'healthy' : 'warning',
-    `${env.os} ${env.osRelease}`, env.isWindows ? null : 'DEJAVU is optimized for Windows; some integrations are unavailable.');
+
+  const guard = checkPlatform();
+  add('Operating system', guard.supported ? 'healthy' : 'error',
+    `${capabilities.displayName} ${env.osRelease} (${process.arch})`,
+    guard.supported ? null : guard.reason || 'Install DEJAVU on Windows x64 or macOS arm64/x64.');
+
+  if (isWindows) {
+    add('PowerShell', env.powershell.pwshAvailable || env.powershell.powershell5Available ? 'healthy' : 'warning',
+      env.powershell.pwshAvailable ? 'PowerShell 7 available' : env.powershell.powershell5Available ? 'Windows PowerShell 5.1 available' : 'Not detected',
+      env.powershell.pwshAvailable || env.powershell.powershell5Available ? null : 'Install PowerShell 7 for full shell tracking support.');
+  } else {
+    const shells = env.shells || [];
+    const active = shells.find((shell) => shell.active)?.name || env.shell;
+    const available = shells.filter((shell) => shell.available).map((shell) => shell.name);
+    const selected = shells.find((shell) => shell.active);
+    const status: DiagnosticStatus = available.length > 0 ? 'healthy' : 'warning';
+    const historyCount = shells.reduce((total, shell) => total + shell.historyFiles.length, 0);
+    add('Shell', status,
+      `${active}${selected?.version ? ` (${selected.version})` : ''}; available: ${available.join(', ') || 'none'}; history files: ${historyCount}`,
+      status === 'healthy' ? null : 'Install zsh, bash or fish or ensure it is on PATH.');
+  }
+
   add('Git CLI', env.gitAvailable ? 'healthy' : 'error', env.gitAvailable ? `Available (${env.gitVersion})` : 'Git not found in PATH',
-    env.gitAvailable ? null : 'Install Git for Windows and restart your terminal.');
+    env.gitAvailable ? null : isWindows
+      ? 'Install Git for Windows and restart your terminal.'
+      : 'Install Git (for example with Xcode Command Line Tools or Homebrew) and restart your terminal.');
   add('GitHub CLI', env.ghAvailable ? 'healthy' : 'not-configured',
     env.ghAvailable ? 'Installed' : 'gh CLI not installed',
     env.ghAvailable ? null : 'Install gh from https://cli.github.com.');
   add('GitHub authentication', !env.ghAvailable ? 'not-configured' : env.ghAuthenticated ? 'healthy' : 'not-configured',
-    env.ghAuthenticated ? `Authenticated as @${env.ghUser}` : 'Not authenticated',
+    env.ghAuthenticated
+      ? (env.ghUser ? `Authenticated as @${env.ghUser}` : 'Authenticated via gh (account name not reported)')
+      : 'Not authenticated',
     env.ghAuthenticated ? null : 'Run `gh auth login`, then `dejavu sync --github`.');
-  add('PowerShell', env.powershell.pwshAvailable || env.powershell.powershell5Available ? 'healthy' : 'warning',
-    env.powershell.pwshAvailable ? 'PowerShell 7 available' : env.powershell.powershell5Available ? 'Windows PowerShell 5.1 available' : 'Not detected',
-    env.powershell.pwshAvailable || env.powershell.powershell5Available ? null : 'Install PowerShell 7 for full shell tracking support.');
   add('Shell integration', shellStatus.isEnabled ? shellStatus.isPaused ? 'warning' : 'healthy' : 'not-configured',
-    shellStatus.isEnabled ? `${shellStatus.enabledProfiles.length} profile(s) patched; paused=${shellStatus.isPaused}` : 'Not installed',
-    shellStatus.isEnabled ? (shellStatus.isPaused ? 'Run `dejavu shell resume`.' : null) : 'Run `dejavu shell enable` to opt in explicitly.');
+    shellStatus.isEnabled
+      ? `${capabilities.shellLabel}: ${shellStatus.enabledProfiles.length} profile(s) patched; paused=${shellStatus.isPaused}`
+      : `Not installed (${capabilities.shellLabel})`,
+    shellStatus.isEnabled
+      ? (shellStatus.isPaused ? 'Run `dejavu shell resume`.' : null)
+      : 'Run `dejavu shell enable` to opt in explicitly.');
+
+  add('Permissions', 'healthy',
+    isWindows
+      ? 'Runs as the current user; no Administrator elevation required.'
+      : 'Runs as the current user; no root/sudo, Full Disk Access, Accessibility or Automation permission required.',
+    null);
+
+  if (capabilities.supportsBackgroundAgent) {
+    const background = adapter.background.status();
+    add('Background agent', background.installed ? (background.loaded ? 'healthy' : 'warning') : 'not-configured',
+      background.detail,
+      background.installed ? (background.loaded ? null : 'Run `dejavu background disable`, then `dejavu background enable`.') : 'Optional: run `dejavu background enable` to schedule local sync (disabled by default).');
+  }
 
   if (context) {
     if (existsSync(getDatabasePath())) {
@@ -66,7 +108,7 @@ export function buildDiagnostics(context: ServiceContext | null = null, openErro
           integrity.ok ? null : 'Run `dejavu restore` with a validated backup, or investigate disk errors.');
         add('Database permissions', 'healthy', 'Database file is readable and writable.', null);
       } catch (error) {
-        add('Database permissions', 'error', String(error), 'Check the permissions of the AppData\\dejavu directory.');
+        add('Database permissions', 'error', String(error), `Check the permissions of the ${dirname(getDatabasePath())} directory.`);
         add('Database integrity', 'unknown', 'Not checked because the database could not be opened.', null);
       }
     } else {
@@ -77,7 +119,7 @@ export function buildDiagnostics(context: ServiceContext | null = null, openErro
     add('Database integrity', 'error', openError || 'Database could not be opened; integrity check was not performed.',
       'Fix the database access error, then re-run `dejavu doctor`.');
     add('Database permissions', 'error', openError || 'Database connection unavailable.',
-      'Check the permissions of the AppData\\dejavu directory.');
+      `Check the permissions of the ${dirname(getDatabasePath())} directory.`);
   }
 
   try {
@@ -103,6 +145,12 @@ export function buildDiagnostics(context: ServiceContext | null = null, openErro
     !context ? 'Not checked because the database could not be opened.'
       : checkpoints.length === 0 ? 'No recorded collector checkpoints with errors.' : `${checkpoints.length} checkpoint(s) reported errors`,
     !context || checkpoints.length === 0 ? null : 'Run `dejavu attention` for details.');
+  const spoolStatus = shellStatus.moduleExists ? 'hooks installed' : 'hooks not installed';
+  add('Collector health', !context ? 'unknown' : checkpoints.length === 0 ? 'healthy' : 'warning',
+    !context ? 'Not checked because the database could not be opened.'
+      : `${capabilities.shellLabel}: ${spoolStatus}; checkpoint source ${shellStatus.checkpointSource}; spool ${existsSync(shellStatus.logPath) ? 'present' : 'not created yet'}.`,
+    checkpoints.length === 0 ? null : 'Run `dejavu sync --status` or `dejavu attention` for collector details.');
+
   const syncMeta = context?.store.getSyncMetadata('github_last_sync');
   const freshness = classifyFreshness(syncMeta?.value ?? null, now, config.github.syncIntervalHours);
   add('GitHub synchronization', !context ? 'unknown' : !syncMeta ? 'not-configured' : freshness.freshness === 'stale' ? 'warning' : 'healthy',

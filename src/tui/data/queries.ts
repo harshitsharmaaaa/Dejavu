@@ -7,17 +7,20 @@
  */
 
 import type Database from 'better-sqlite3';
+import { existsSync } from 'fs';
 import { openDatabase } from '../../core/db/database.js';
 import { runMigrations } from '../../core/db/migrations.js';
 import { Store } from '../../core/db/store.js';
-import { getDatabasePath } from '../../core/paths/paths.js';
-import { getShellStatus } from '../../shell/powershell.js';
+import { getAppDataDir, getDatabasePath } from '../../core/paths/paths.js';
+import { detectEnvironment, type DetectedEnvironment } from '../../core/env/detect.js';
+import { getPlatformAdapter } from '../../platform/index.js';
+import { activeShellName } from '../../platform/macos/system/shells.js';
 import { isAdminCommand, isFixturePath } from '../lib/filters.js';
 import { localDateKey, normalizeQuery } from '../lib/search.js';
 import { loadConfig } from '../../core/config/config.js';
 import { getStoredHandoff } from '../../services/handoff.js';
 import { classifyAllProjects } from '../../services/lifecycle.js';
-import type { ContextIntelligence } from '../types.js';
+import type { ContextIntelligence, PlatformDiagnostics } from '../types.js';
 import type {
   AttentionItem,
   BranchRecord,
@@ -84,6 +87,48 @@ function latestBranches(db: Db): Map<string, string> {
   return result;
 }
 
+function buildPlatformDiagnostics(environment: DetectedEnvironment | null, lastSyncAt: string | null): PlatformDiagnostics {
+  const adapter = getPlatformAdapter();
+  const capabilities = adapter.capabilities;
+  const shellStatus = adapter.shellIntegration.getStatus();
+  const background = adapter.background.status();
+  const activeShell = environment?.shell || (process.platform === 'darwin' ? activeShellName(process.env) : 'powershell');
+  const shells = environment?.shells || [];
+  return {
+    os: capabilities.displayName,
+    osRelease: environment?.osRelease || '',
+    architecture: process.arch,
+    platformFamily: capabilities.family,
+    activeShell,
+    shellLabel: capabilities.shellLabel,
+    shells: shells.map((shell) => ({ name: shell.name, available: shell.available, active: shell.active })),
+    shellIntegration: {
+      enabled: shellStatus.isEnabled,
+      paused: shellStatus.isPaused,
+      hooksInstalled: shellStatus.moduleExists,
+      checkpointSource: shellStatus.checkpointSource,
+    },
+    collector: {
+      checkpointSource: shellStatus.checkpointSource,
+      spoolPresent: existsSync(shellStatus.logPath),
+      hooksInstalled: shellStatus.moduleExists,
+      backgroundInstalled: background.installed,
+      backgroundLoaded: background.loaded,
+    },
+    github: {
+      cliAvailable: Boolean(environment?.ghAvailable),
+      authenticated: Boolean(environment?.ghAuthenticated),
+      lastSyncAt,
+    },
+    permissions: {
+      requiresRoot: capabilities.requiresRoot,
+      requiresFullDiskAccess: capabilities.requiresFullDiskAccess,
+      dataDirectory: getAppDataDir(),
+    },
+    lastSyncAt,
+  };
+}
+
 export function emptySnapshot(): DashboardSnapshot {
   return {
     generatedAt: new Date().toISOString(),
@@ -107,6 +152,7 @@ export function emptySnapshot(): DashboardSnapshot {
     tracking: { isEnabled: false, isPaused: false },
     github: { lastSyncAt: null, hasData: false, isStale: true, syncedPrs: 0, syncedReviews: 0, syncedChecks: 0 },
     health: { database: 'unknown', github: 'unknown', tracking: 'unknown' },
+    diagnostics: buildPlatformDiagnostics(null, null),
     context: {
       handoff: null, lifecycle: {}, worktreeCount: 0, handoffCount: 0,
       sync: { partial: false, lastSuccessAt: null, pending: 0 }, exclusions: 0,
@@ -368,7 +414,9 @@ export function loadSnapshot(): DashboardSnapshot {
       isAdmin: isAdminCommand(text(row.command), nullableText(row.cwd)),
     }));
 
-    const shellStatus = getShellStatus();
+    const shellStatus = getPlatformAdapter().shellIntegration.getStatus();
+    let environment: DetectedEnvironment | null = null;
+    try { environment = detectEnvironment(); } catch { environment = null; }
     const syncMeta = store.getSyncMetadata('github_last_sync');
     const lastSyncAt = syncMeta?.value ?? null;
     const syncedPrs = store.count('pull_requests');
@@ -419,6 +467,7 @@ export function loadSnapshot(): DashboardSnapshot {
       tracking: { isEnabled: shellStatus.isEnabled, isPaused: shellStatus.isPaused },
       github: { lastSyncAt, hasData, isStale, syncedPrs, syncedReviews, syncedChecks },
       health,
+      diagnostics: buildPlatformDiagnostics(environment, lastSyncAt),
       context: contextForSnapshot(store, db, genuine),
     };
   } catch {

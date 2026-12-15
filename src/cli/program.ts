@@ -27,10 +27,11 @@ import { registerReportCommand } from './commands/report.js';
 import { registerPurgeCommand } from './commands/purge.js';
 import { registerPrivacyCommands } from './commands/privacy.js';
 import { registerDatabaseCommands } from './commands/database.js';
+import { registerBackgroundCommand } from './commands/background.js';
 
 export function buildProgram(): Command {
   const program = new Command();
-  program.name('dejavu').version(VERSION).description('Local-first developer activity intelligence for Windows.');
+  program.name('dejavu').version(VERSION).description('Local-first developer activity intelligence for Windows and macOS.');
 
   registerInitCommand(program);
   registerBriefingCommand(program);
@@ -58,6 +59,7 @@ export function buildProgram(): Command {
   registerPurgeCommand(program);
   registerPrivacyCommands(program);
   registerDatabaseCommands(program);
+  registerBackgroundCommand(program);
 
   return program;
 }

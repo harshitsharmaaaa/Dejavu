@@ -53,6 +53,7 @@ export class PowerShellHistoryCollector {
             exitStatus: null,
             sessionId: 'historical',
             source: 'historical',
+            shell: 'powershell',
           });
         }
       } catch {

@@ -8,12 +8,12 @@ import { redactSecrets } from '../../core/secrets/redaction.js';
 import { getDefaultScanRoots, loadConfig, saveConfig } from '../../core/config/config.js';
 import { gitHubSlugFromRemoteUrl } from '../../core/repositories/remote.js';
 import { discoverGitRepos } from '../../core/discovery.js';
-import { historyCommandId, PowerShellHistoryCollector } from '../../sources/history.js';
+import { historyCommandId } from '../../sources/history.js';
 import { GitCliClient } from '../../git/client.js';
 import { readGitRepositoryHistory } from '../../git/history.js';
 import { GhCliGitHubClient } from '../../github/client.js';
 import { syncGitHub } from '../../github/sync.js';
-import { enableShellIntegration, getShellStatus } from '../../shell/powershell.js';
+import { getPlatformAdapter } from '../../platform/index.js';
 import { JsonlEventIngestion } from '../../sources/ingestion.js';
 import { startDashboard } from '../../tui/app.js';
 import { isSuppressed } from '../../services/privacyControl.js';
@@ -41,27 +41,41 @@ async function promptUser(question: string, defaultAnswer = 'y'): Promise<string
 export async function runInit(options: InitOptions = {}): Promise<{ gitRepositoriesWithErrors: number }> {
   const isInteractive = !options.nonInteractive && process.stdin.isTTY;
   const config = loadConfig();
+  const adapter = getPlatformAdapter();
+  const capabilities = adapter.capabilities;
+  const isWindows = capabilities.family === 'windows';
+  const shellLabel = capabilities.shellLabel;
 
   console.log('======================================================');
-  console.log('  DEJAVU — Developer Activity Intelligence for Windows');
+  console.log('  DEJAVU — Developer Activity Intelligence for Windows and macOS');
   console.log('======================================================\n');
 
   // STEP 1 — Environment detection
   console.log('[STEP 1/10] Detecting environment...');
   const env = detectEnvironment();
-  console.log(`  OS:               ${env.os} (${env.osRelease})`);
+  console.log(`  OS:               ${capabilities.displayName} (${env.osRelease}) · ${process.arch}`);
   console.log(`  Node.js:          ${env.nodeVersion}`);
-  console.log(`  PowerShell:       ${env.powershell.version || 'unavailable'} (${env.powershell.edition || 'standard'})`);
+  if (isWindows) {
+    console.log(`  PowerShell:       ${env.powershell.version || 'unavailable'} (${env.powershell.edition || 'standard'})`);
+  } else {
+    const detectedShells = env.shells || [];
+    console.log(`  Active shell:     ${env.shell}`);
+    console.log(`  Shells:           ${detectedShells.map((shell) => `${shell.name}${shell.available ? '' : ' (missing)'}`).join(', ') || 'none detected'}`);
+  }
   console.log(`  Git:              ${env.gitAvailable ? 'installed (' + env.gitVersion + ')' : 'NOT FOUND'}`);
   console.log(`  GitHub CLI:       ${env.ghAvailable ? (env.ghAuthenticated ? (env.ghUser ? 'authenticated as @' + env.ghUser : 'authenticated') : 'installed (unauthenticated)') : 'NOT FOUND'}`);
   console.log(`  App Data:         ${env.appDataDir}`);
 
-  const shellAvailable = env.powershell.pwshAvailable || env.powershell.powershell5Available;
+  const shellAvailable = adapter.shellIntegration.isAvailable();
   console.log('\n  FEATURE AVAILABILITY');
   console.log('    Core (database, briefing, search, recall, sessions): ready');
-  console.log(`    Git indexing:              ${env.gitAvailable ? 'ready' : 'unavailable — install Git for Windows to enable'}`);
+  console.log(`    Git indexing:              ${env.gitAvailable ? 'ready' : isWindows ? 'unavailable — install Git for Windows to enable' : 'unavailable — install Git (Xcode Command Line Tools or Homebrew) to enable'}`);
   console.log(`    GitHub synchronization:    ${env.ghAvailable ? (env.ghAuthenticated ? 'ready' : 'gh installed but not authenticated') : 'unavailable — install gh only if you want PR data'}`);
-  console.log(`    PowerShell tracking:       ${shellAvailable ? 'ready (opt-in)' : 'unavailable — uses built-in Windows PowerShell or PowerShell 7'}`);
+  if (isWindows) {
+    console.log(`    PowerShell tracking:       ${shellAvailable ? 'ready (opt-in)' : 'unavailable — uses built-in Windows PowerShell or PowerShell 7'}`);
+  } else {
+    console.log(`    Shell tracking:            ${shellAvailable ? `ready (opt-in: ${shellLabel})` : 'unavailable — install zsh, bash or fish'}`);
+  }
 
   // STEP 2 — Explain and obtain permissions
   let enableShell = options.enableShell || false;
@@ -84,10 +98,13 @@ export async function runInit(options: InitOptions = {}): Promise<{ gitRepositor
 
     // Never offer a feature whose host executable is absent.
     if (shellAvailable && !options.enableShell && !options.skipShell) {
-      const answer = await promptUser('  Enable continuous PowerShell terminal tracking? [y/N]: ', 'n');
+      const promptLabel = isWindows ? 'PowerShell' : shellLabel;
+      const answer = await promptUser(`  Enable continuous ${promptLabel} terminal tracking? [y/N]: `, 'n');
       enableShell = answer.toLowerCase() === 'y';
     } else if (!shellAvailable) {
-      console.log('  PowerShell tracking is not offered because no PowerShell host was detected.');
+      console.log(isWindows
+        ? '  PowerShell tracking is not offered because no PowerShell host was detected.'
+        : '  Shell tracking is not offered because no supported shell (zsh, bash, fish) was detected.');
     }
   } else {
     console.log('\n[STEP 2/10] Permissions: Running in non-interactive mode with standard defaults.');
@@ -117,22 +134,33 @@ export async function runInit(options: InitOptions = {}): Promise<{ gitRepositor
   // STEP 4 — Import historical terminal history
   let historyCount = 0;
   if (!options.skipHistory && shellAvailable) {
-    console.log('\n[STEP 4/10] Discovering historical PowerShell history...');
+    console.log(isWindows
+      ? '\n[STEP 4/10] Discovering historical PowerShell history...'
+      : '\n[STEP 4/10] Discovering historical shell history (Zsh, Bash, Fish)...');
     try {
-      const history = await new PowerShellHistoryCollector().import();
-      for (const cmd of history.commands) {
-        cmd.command = redactSecrets(cmd.command);
-        const cmdId = historyCommandId(cmd.command);
-        store.insertCommand(cmd, cmdId);
-        historyCount++;
+      const collectors = adapter.getHistoryCollectors();
+      for (const collector of collectors) {
+        const history = await collector.import();
+        for (const cmd of history.commands) {
+          cmd.command = redactSecrets(cmd.command);
+          const cmdId = historyCommandId(cmd.command);
+          store.insertCommand(cmd, cmdId);
+          historyCount++;
+        }
       }
-      console.log(`  PSReadLine history entries indexed: ${historyCount}`);
+      console.log(isWindows
+        ? `  PSReadLine history entries indexed: ${historyCount}`
+        : `  Shell history entries indexed: ${historyCount}`);
     } catch (err) {
       console.log('  History import skipped: ' + String(err));
     }
   } else {
     console.log('\n[STEP 4/10] Historical terminal history import skipped.');
-    if (!shellAvailable) console.log('  No PowerShell host available to own PSReadLine history.');
+    if (!shellAvailable) {
+      console.log(isWindows
+        ? '  No PowerShell host available to own PSReadLine history.'
+        : '  No supported shell available to own native shell history.');
+    }
   }
 
   // STEP 5 — Discover development projects
@@ -148,7 +176,9 @@ export async function runInit(options: InitOptions = {}): Promise<{ gitRepositor
       }
     }
   } else {
-    console.log('  Project discovery uses Git; install Git for Windows to enable it later.');
+    console.log(isWindows
+      ? '  Project discovery uses Git; install Git for Windows to enable it later.'
+      : '  Project discovery uses Git; install Git (Xcode Command Line Tools or Homebrew) to enable it later.');
   }
   console.log(`  Projects discovered: ${projects.size}`);
 
@@ -232,7 +262,7 @@ export async function runInit(options: InitOptions = {}): Promise<{ gitRepositor
       prsDiscovered = syncRes.prsDiscovered;
       reviewsSynced = syncRes.reviewsSynced;
       checksSynced = syncRes.checksSynced;
-      console.log(`  GitHub account:           @${env.ghUser}`);
+      console.log(`  GitHub account:           ${env.ghUser ? '@' + env.ghUser : 'authenticated (account name not reported)'}`);
       console.log(`  Pull requests discovered: ${prsDiscovered}`);
       if (syncRes.skipped > 0) console.log(`  PRs skipped by privacy controls: ${syncRes.skipped}`);
       console.log(`  Reviews synchronized:     ${reviewsSynced}`);
@@ -254,24 +284,29 @@ export async function runInit(options: InitOptions = {}): Promise<{ gitRepositor
   console.log('\n[STEP 8/10] Configuring continuous tracking...');
   let trackingStatus = 'DISABLED';
   if (enableShell && !shellAvailable) {
-    console.log('  PowerShell tracking requested but no PowerShell host is available; nothing was configured.');
+    console.log(isWindows
+      ? '  PowerShell tracking requested but no PowerShell host is available; nothing was configured.'
+      : '  Shell tracking requested but no supported shell is available; nothing was configured.');
     enableShell = false;
   }
   if (enableShell) {
     try {
-      const res = enableShellIntegration();
-      console.log(`  PowerShell tracking module installed at: ${res.modulePath}`);
+      const res = adapter.shellIntegration.enable();
+      console.log(isWindows
+        ? `  PowerShell tracking module installed at: ${res.modulePath}`
+        : `  Shell hooks installed at: ${res.modulePath}`);
       console.log(`  Profiles configured: ${res.changed.length > 0 ? res.changed.join(', ') : 'none needed'}`);
       trackingStatus = 'ENABLED';
     } catch (err) {
       console.log('  Failed to enable shell integration: ' + String(err));
     }
   } else {
-    const current = getShellStatus();
+    const current = adapter.shellIntegration.getStatus();
     trackingStatus = current.isEnabled ? (current.isPaused ? 'PAUSED' : 'ENABLED') : 'DISABLED';
-    console.log(`  PowerShell tracking is currently: ${trackingStatus}`);
+    console.log(`  ${shellLabel} tracking is currently: ${trackingStatus}`);
     if (shellAvailable) console.log('  You can enable continuous tracking anytime with `dejavu shell enable`.');
-    else console.log('  Install Windows PowerShell 5.1 or PowerShell 7 to enable continuous tracking.');
+    else if (isWindows) console.log('  Install Windows PowerShell 5.1 or PowerShell 7 to enable continuous tracking.');
+    else console.log('  Install zsh, bash or fish to enable continuous tracking.');
   }
 
   // STEP 9 — Build the initial developer activity index
@@ -294,8 +329,12 @@ export async function runInit(options: InitOptions = {}): Promise<{ gitRepositor
     : 'DEJAVU INITIALIZATION COMPLETE');
   console.log('======================================================');
   console.log('\nSYSTEM');
-  console.log(`  Platform:                  ${env.os} (${env.osRelease})`);
-  console.log(`  PowerShell:                ${shellAvailable ? env.powershell.version : 'unavailable'}`);
+  console.log(`  Platform:                  ${capabilities.displayName} (${env.osRelease}) · ${process.arch}`);
+  if (isWindows) {
+    console.log(`  PowerShell:                ${shellAvailable ? env.powershell.version : 'unavailable'}`);
+  } else {
+    console.log(`  Shell:                     ${env.shell}${shellAvailable ? ' (available)' : ' (unavailable)'}`);
+  }
   console.log(`  Database:                  Initialized`);
 
   console.log('\nDEVELOPER HISTORY');
@@ -306,13 +345,13 @@ export async function runInit(options: InitOptions = {}): Promise<{ gitRepositor
   console.log(`  Terminal history entries:  ${store.count('terminal_commands')}`);
 
   console.log('\nGITHUB');
-  console.log(`  Account:                   ${env.ghUser ? '@' + env.ghUser : 'Not connected'}`);
+  console.log(`  Account:                   ${env.ghAuthenticated ? (env.ghUser ? '@' + env.ghUser : 'Connected (authenticated via gh)') : 'Not connected'}`);
   console.log(`  Pull requests discovered:  ${store.count('pull_requests')}`);
   console.log(`  Reviews synchronized:      ${store.count('reviews')}`);
   console.log(`  Checks synchronized:       ${store.count('check_runs')}`);
 
   console.log('\nCONTINUOUS TRACKING');
-  console.log(`  PowerShell integration:    ${trackingStatus}`);
+  console.log(`  ${shellLabel} integration: ${trackingStatus}`);
   console.log(`  File monitoring:           ${config.tracking.fileMonitoring ? 'ENABLED' : 'OFF (enable explicitly with dejavu config)'}`);
 
   console.log('\nDATABASE');
@@ -342,9 +381,9 @@ export function registerInitCommand(program: Command): void {
     .option('--non-interactive', 'Run without interactive prompts using safe defaults.')
     .option('--scan-root <paths...>', 'Specify development roots to scan for projects.')
     .option('--skip-github', 'Skip GitHub pull request and check synchronization.')
-    .option('--skip-shell', 'Do not install PowerShell continuous tracking module.')
-    .option('--skip-history', 'Skip importing historical PSReadLine command history.')
-    .option('--enable-shell', 'Explicitly enable PowerShell continuous tracking.')
+    .option('--skip-shell', 'Do not install shell continuous tracking integration.')
+    .option('--skip-history', 'Skip importing historical shell command history.')
+    .option('--enable-shell', 'Explicitly enable continuous shell tracking.')
     .action(async (options: InitOptions) => {
       const result = await runInit(options);
       if (result.gitRepositoriesWithErrors > 0) process.exitCode = 1;

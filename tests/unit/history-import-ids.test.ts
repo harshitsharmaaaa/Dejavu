@@ -38,7 +38,7 @@ describe('PSReadLine import identity', () => {
     expect(historyCommandId(COMMANDS[0])).toBe(historyCommandId(COMMANDS[0]));
   });
 
-  describe('during init', () => {
+  describe.runIf(process.platform === 'win32')('during init (PSReadLine)', () => {
     let tempDir: string;
     let originalAppData: string | undefined;
     let logSpy: ReturnType<typeof vi.spyOn>;
