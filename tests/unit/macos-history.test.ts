@@ -175,13 +175,13 @@ describe('macOS shell history parsers', () => {
     };
     const paths = resolveDefaultHistoryPaths(env, '/Users/tester');
     expect(paths.zsh).toEqual(['/tmp/custom/zsh_hist']);
-    expect(paths.bash).toEqual(['/Users/tester/.bash_history']);
-    expect(paths.fish).toEqual(['/tmp/xdg/fish/fish_history']);
+    expect(paths.bash).toEqual([join('/Users/tester', '.bash_history')]);
+    expect(paths.fish).toEqual([join('/tmp/xdg', 'fish', 'fish_history')]);
 
     const bashEnv = { SHELL: '/bin/bash', HOME: '/Users/tester', HISTFILE: '~/bash_hist', ZDOTDIR: '/tmp/zdot' };
     const bashPaths = resolveDefaultHistoryPaths(bashEnv, '/Users/tester');
-    expect(bashPaths.bash).toEqual(['/Users/tester/bash_hist']);
-    expect(bashPaths.zsh).toEqual(['/tmp/zdot/.zsh_history']);
+    expect(bashPaths.bash).toEqual([join('/Users/tester', 'bash_hist')]);
+    expect(bashPaths.zsh).toEqual([join('/tmp/zdot', '.zsh_history')]);
   });
 });
 
