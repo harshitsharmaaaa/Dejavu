@@ -314,10 +314,12 @@ from the adapter plus this environment snapshot.
   against an isolated data directory and verifies `doctor`, `init`, `briefing`,
   `recall`, `search`, `status`, backup/restore and Git E2E.
 - CI: existing `windows-latest` job stays; add `macos-15` (arm64) and
-  `macos-15-intel` (x64) jobs on Node 22/24, plus packaging/E2E jobs for
-  Windows x64 and macOS arm64 + Intel (clean-prefix tarball install, native
-  SQLite check, installed CLI/Git/backup/restore flow). A release job publishes
-  nothing automatically. Real `launchctl` lifecycle is covered by an injected
+  `macos-15-intel` (x64) jobs on Node 22/24, plus packaging/E2E for Windows
+  x64 and macOS Intel and packaging/E2E steps on the macOS arm64 Node 22 test
+  job (clean-prefix tarball install, native SQLite check, installed
+  CLI/Git/backup/restore flow). Running arm64 packaging inside the acquired
+  arm64 test runner avoids a separate arm64 job queue during hosted-runner
+  capacity constraints. A release job publishes nothing automatically. Real `launchctl` lifecycle is covered by an injected
   launchctl runner in CI; fish hook syntax tests run only when `fish` is
   installed on the runner.
 
