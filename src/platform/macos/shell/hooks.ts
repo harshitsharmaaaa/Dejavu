@@ -284,11 +284,14 @@ function newToken() {
 // contender's live recovery mutex, letting both enter the protected section.
 // Here every contender publishes one uniquely named candidate with
 // open('wx') — nobody can overwrite another's candidate — and the unique
-// minimum-mtime live candidate wins. Candidate mtime is kernel-assigned at
-// write completion, so a later publisher can never outrank an earlier live
-// publisher. Dead-PID candidates are ignored (crash recovery); partial
-// candidates block until aged out; an exact mtime tie elects nobody.
-// Release unlinks only the releaser's own candidate file.
+// minimum-mtime live candidate wins. Ordering contract (see spoolLock.ts):
+// same-host kernel mtime assignment must be monotonic non-decreasing in
+// publication-completion order during active contention; equal timestamps
+// elect nobody (fail-safe tie). Dead-PID candidates are ignored (crash
+// recovery); partial candidates block until aged out. The stale main token
+// is freshly re-confirmed after election, immediately before renaming, and
+// a live owner's PID independently blocks replacement. Release unlinks only
+// the releaser's own candidate file.
 function ensureRecoveryDir() {
   try {
     mkdirSync(RECOVERY_DIR, { recursive: true, mode: 0o700 });
@@ -425,11 +428,14 @@ function signalTestBarrier(barrierDir) {
 
 function replaceStaleLock(token, session) {
   if (!session) return false;
+  // Election first, then fresh stale-token confirmation immediately before
+  // the rename, mirroring spoolLock.ts: a contender stalled after winning
+  // election re-reads the main lock and aborts on a live successor token.
+  if (!isRecoveryWinner(session)) return false;
   const snapshot = readLock(LOCK_PATH);
   if (!lockIsStale(snapshot, MALFORMED_LOCK_GRACE_MS)) return false;
   const confirmed = readLock(LOCK_PATH);
   if (!confirmed || confirmed.token !== snapshot.token || !lockIsStale(confirmed, MALFORMED_LOCK_GRACE_MS)) return false;
-  if (!isRecoveryWinner(session)) return false;
   replaceLock(LOCK_PATH, token);
   const publishedMain = readLock(LOCK_PATH);
   if (!publishedMain || publishedMain.token !== token || !isRecoveryWinner(session)) {

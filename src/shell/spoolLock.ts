@@ -275,16 +275,24 @@ function releaseLockFile(lockPath: string, token: string): void {
  *   until its mtime is older than the grace period, after which it is
  *   abandoned. A stalled publisher that later completes its write gets a
  *   fresh mtime, so it sorts after anyone who legitimately won meanwhile.
- * - An exact mtime tie for the minimum yields no winner. The protocol does
- *   not rely on any particular timestamp resolution: on a filesystem whose
- *   timestamps are identical for two publications, readers still observe
- *   the same mtime for the same inode, so the tie is detected identically
- *   everywhere and fails safe (timeout) instead of electing two winners.
- *   The spool and recovery directories are assumed to be on a local
- *   filesystem with coherent same-host metadata visibility. As a backstop,
- *   election alone never authorizes replacing a main lock whose recorded
- *   owner PID is alive, so even a clock anomaly cannot let a reclaimer
- *   overwrite a live holder's main lock.
+ * - An exact mtime tie for the minimum yields no winner: readers observe
+ *   identical metadata for the same inode, so a tie is detected everywhere
+ *   and fails safe (timeout) instead of electing two winners.
+ * - Ordering assumption (explicit contract): candidate mtimes are assigned
+ *   by the same host kernel clock, and assignment must be monotonic
+ *   non-decreasing in publication-completion order for candidates published
+ *   while contention is active. Ordinary slewed clock adjustments preserve
+ *   this; a stepped backward adjustment (admin action, VM snapshot restore)
+ *   landing inside an active contention window could assign a later
+ *   publication an earlier mtime and is outside the supported contract.
+ *   POSIX pathname operations offer no compare-and-swap, so this assumption
+ *   is what the election ordering rests on; the deterministic tests force
+ *   every other interleaving. Independent backstops narrow the residual
+ *   risk: the reclaimer re-reads and re-confirms the stale main token
+ *   immediately before renaming (after election), re-verifies token and
+ *   election after renaming, and never replaces a main lock whose recorded
+ *   owner PID is alive. The spool and recovery directories are assumed to
+ *   be on a local filesystem with coherent same-host metadata visibility.
  * - Releasing recovery unlinks only the releaser's own unique candidate
  *   file, so delayed cleanup can never remove a successor's claim.
  *
@@ -488,14 +496,18 @@ function writeFileSyncForBarrier(path: string): void {
 }
 
 /**
- * Reclaim a stale main (or Windows) lock while holding recovery election.
- * The elected reclaimer is the only process that renames the main lock, and
- * it re-verifies election before and after the rename. Rename keeps the main
- * pathname occupied throughout, so the link-create fast path can never slip
- * into a gap and create a second lock.
+ * Reclaim a stale main lock while holding recovery election. Election is
+ * checked first, then the stale main token is read and immediately
+ * re-confirmed, so a contender that stalls after winning election re-reads
+ * the main lock before renaming and aborts if a successor's live token has
+ * replaced the stale one in the meantime. After the rename (which keeps the
+ * main pathname occupied, so the link-create fast path can never slip into
+ * a gap), both the published token and election are re-verified.
  */
 function tryReplaceStalePosixLock(lockPath: string, token: string, session: RecoverySession | null): boolean {
   if (!session) return false;
+  if (!isRecoveryWinner(session)) return false;
+
   const snapshot = lockSnapshot(lockPath);
   if (!snapshot) return false;
   if (!isPosixLockStale(snapshot, MALFORMED_LOCK_GRACE_MS)) return false;
@@ -503,7 +515,6 @@ function tryReplaceStalePosixLock(lockPath: string, token: string, session: Reco
   const confirmed = lockSnapshot(lockPath);
   if (!confirmed || confirmed.token !== snapshot.token) return false;
   if (!isPosixLockStale(confirmed, MALFORMED_LOCK_GRACE_MS)) return false;
-  if (!isRecoveryWinner(session)) return false;
 
   replaceLockAtomically(lockPath, token);
   const publishedMain = lockSnapshot(lockPath);

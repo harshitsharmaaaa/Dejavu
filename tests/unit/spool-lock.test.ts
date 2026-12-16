@@ -550,6 +550,89 @@ withSpoolLockSync(spoolPath, () => {
       rmSync(dir, { recursive: true, force: true });
     }
   }, 30000);
+
+  it('orders election by candidate mtime, independent of file creation sequence', () => {
+    // Simulation of the documented ordering assumption: election sorts by
+    // kernel-assigned mtime, not by directory entry or creation order. The
+    // supported contract requires mtime assignment to be monotonic in
+    // publication-completion order; this test pins the mechanism (mtime is
+    // the key, ties fail closed) that the contract relies on. It does not
+    // claim to prove clock monotonicity on any given filesystem.
+    const dir = mkdtempSync(join(tmpdir(), 'dejavu-election-order-'));
+    try {
+      const lockPath = join(dir, 'spool.jsonl.lock');
+      const now = Date.now();
+      // Created first, but with the later mtime.
+      const createdFirst = seedRecoveryCandidate(lockPath, process.pid, new Date(now - 1000));
+      // Created second, but with the earlier mtime (as a stepped-back clock
+      // during contention would assign). Election must pick this file,
+      // proving the ordering key is mtime rather than insertion order.
+      const createdSecond = seedRecoveryCandidate(lockPath, process.pid, new Date(now - 5000));
+      expect(createdSecond).not.toBe(createdFirst);
+      const election = spoolLockTestHooks.evaluateRecoveryCandidates(lockPath);
+      expect(election.winner?.path).toBe(createdSecond);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('never displaces a live main-lock owner even with the oldest recovery candidate', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'dejavu-live-owner-backstop-'));
+    const spoolPath = join(dir, 'spool.jsonl');
+    const lockPath = `${spoolPath}.lock`;
+    const children: ReturnType<typeof spawnLockScriptChild>[] = [];
+    let sleeper: ReturnType<typeof spawnLockScriptChild> | null = null;
+    try {
+      writeFileSync(spoolPath, '', 'utf-8');
+      sleeper = spawnLockScriptChild('setInterval(() => {}, 1000);', []);
+      children.push(sleeper);
+      const sleeperPid = sleeper.child.pid;
+      if (!sleeperPid) throw new Error('sleeper has no pid');
+      // Live owner: main lock token names the sleeper PID, and the sleeper
+      // also holds the oldest recovery candidate, so it would win any
+      // election. The contender must still not enter while it lives: the
+      // PID-staleness gate independently blocks main-lock replacement.
+      writeFileSync(lockPath, `${sleeperPid}\n0123456789abcdef\n`, 'utf-8');
+      seedRecoveryCandidate(lockPath, sleeperPid, new Date(Date.now() - 60000));
+
+      const contender = spawnLockScriptChild(`
+import { withSpoolLockSync } from ${JSON.stringify(lockModuleUrl)};
+import { existsSync, writeFileSync } from 'node:fs';
+const spoolPath = process.argv[1];
+const workDir = process.argv[2];
+const wait = new Int32Array(new SharedArrayBuffer(4));
+withSpoolLockSync(spoolPath, () => {
+  writeFileSync(workDir + '/entered', 'inside');
+  while (!existsSync(workDir + '/release')) Atomics.wait(wait, 0, 0, 5);
+});
+`, [spoolPath, dir]);
+      children.push(contender);
+
+      // Bounded observation window: entry is impossible while the owner PID
+      // is alive (not merely unlikely), so this cannot pass spuriously.
+      await new Promise((resolve) => setTimeout(resolve, 800));
+      expect(existsSync(join(dir, 'entered'))).toBe(false);
+      expect(readFileSync(lockPath, 'utf-8')).toBe(`${sleeperPid}\n0123456789abcdef\n`);
+
+      // Owner crash: successor recovers (dead candidate ignored, stale main
+      // replaced) and enters exactly once.
+      sleeper.child.kill('SIGKILL');
+      await sleeper.exit;
+      await waitForCondition(() => existsSync(join(dir, 'entered')), 'contender to recover after owner crash');
+      writeFileSync(join(dir, 'release'), 'release');
+      const result = await contender.exit;
+      expect(result.code, contender.stderr()).toBe(0);
+      expect(existsSync(lockPath)).toBe(false);
+      expect(listCandidateFiles(lockPath)).toEqual([]);
+    } finally {
+      try { writeFileSync(join(dir, 'release'), 'release'); } catch { /* ignore */ }
+      for (const c of children) {
+        c.child.kill();
+        await c.exit.catch(() => undefined);
+      }
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 30000);
 });
 
 describe.runIf(process.platform === 'win32')('Windows abandoned-lock recovery election', () => {
