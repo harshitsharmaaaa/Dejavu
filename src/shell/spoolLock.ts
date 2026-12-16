@@ -5,13 +5,17 @@ import {
   existsSync,
   fsyncSync,
   linkSync,
+  mkdirSync,
   openSync,
+  readdirSync,
   readFileSync,
   renameSync,
+  rmdirSync,
   statSync,
   unlinkSync,
   writeSync,
 } from 'fs';
+import { join } from 'path';
 
 const lockWait = new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT));
 const RECOVERY_LOCK_GRACE_MS = 2000;
@@ -44,16 +48,6 @@ exit 1
   return !result.error && result.status === 0;
 }
 
-function lockOwnerIsAlive(lockPath: string): boolean {
-  try {
-    const pid = Number.parseInt(readFileSync(lockPath, 'utf-8').trim(), 10);
-    if (!Number.isInteger(pid) || pid <= 0) return false;
-    return pidIsAlive(pid);
-  } catch {
-    return false;
-  }
-}
-
 function pidIsAlive(pid: number): boolean {
   try {
     process.kill(pid, 0);
@@ -72,32 +66,73 @@ function writeAllSync(fd: number, value: string): void {
   }
 }
 
+/**
+ * Whether a Windows lock file may be abandoned: its recorded owner PID is
+ * gone, or the file is malformed and older than the grace period (a holder
+ * that crashed between create and PID write). A malformed but young file is
+ * never reclaimable, so a live holder mid-write cannot be preempted.
+ */
+function windowsLockIsReclaimable(lockPath: string): boolean {
+  try {
+    const firstLine = readFileSync(lockPath, 'utf-8').split('\n', 1)[0]?.trim() ?? '';
+    const pid = /^\d+$/.test(firstLine) ? Number(firstLine) : NaN;
+    if (Number.isInteger(pid) && pid > 0) return !pidIsAlive(pid);
+    return Date.now() - statSync(lockPath).mtimeMs > MALFORMED_LOCK_GRACE_MS;
+  } catch {
+    return false;
+  }
+}
+
 /** Acquire the Windows spool lock using the existing open('wx') contract. */
 function acquireSpoolLockWindows(lockPath: string): number {
   const deadline = Date.now() + LOCK_TIMEOUT_MS;
   let nextRecoveryAttempt = 0;
-  while (true) {
-    try {
-      const fd = openSync(lockPath, 'wx', 0o600);
+  let recovery: RecoverySession | null = null;
+  try {
+    while (true) {
       try {
-        writeAllSync(fd, `${process.pid}\n`);
-        fsyncSync(fd);
-        return fd;
+        const fd = openSync(lockPath, 'wx', 0o600);
+        try {
+          writeAllSync(fd, `${process.pid}\n`);
+          fsyncSync(fd);
+          return fd;
+        } catch (error) {
+          closeSync(fd);
+          try { unlinkSync(lockPath); } catch { /* ignore */ }
+          throw error;
+        }
       } catch (error) {
-        closeSync(fd);
-        try { unlinkSync(lockPath); } catch { /* ignore */ }
-        throw error;
+        const code = errorCode(error);
+        if (code !== 'EEXIST') throw error;
+        // Reclaiming an abandoned Windows lock is gated by the same candidate
+        // election as POSIX recovery (see below): only the elected contender
+        // may delete the stale file, and only while it is still reclaimable.
+        // Deleting on a timer or on a stale PID read alone could remove a live
+        // successor's lock file.
+        if (existsSync(lockPath) && windowsLockIsReclaimable(lockPath) && Date.now() >= nextRecoveryAttempt) {
+          nextRecoveryAttempt = Date.now() + 1000;
+          recovery ??= publishRecoveryCandidate(lockPath);
+          if (!recovery.barrierDone) {
+            testBarrierAfterPublish(recovery);
+            recovery.barrierDone = true;
+          }
+          if (isRecoveryWinner(recovery) && windowsLockIsReclaimable(lockPath)) {
+            // Hold the election across the delete: releasing first would let
+            // a successor win election and create a live lock that this
+            // process's delayed delete could then remove. The session is
+            // released only after the delete attempt completes.
+            const deleted = recoverAbandonedLockWindows(lockPath);
+            releaseRecoverySession(recovery);
+            recovery = null;
+            if (deleted) continue;
+          }
+        }
+        if (Date.now() >= deadline) throw new Error(`Timed out waiting for spool lock ${lockPath}.`);
+        Atomics.wait(lockWait, 0, 0, 10);
       }
-    } catch (error) {
-      const code = errorCode(error);
-      if (code !== 'EEXIST') throw error;
-      if (existsSync(lockPath) && (!lockOwnerIsAlive(lockPath) || Date.now() >= nextRecoveryAttempt)) {
-        nextRecoveryAttempt = Date.now() + 1000;
-        if (recoverAbandonedLockWindows(lockPath)) continue;
-      }
-      if (Date.now() >= deadline) throw new Error(`Timed out waiting for spool lock ${lockPath}.`);
-      Atomics.wait(lockWait, 0, 0, 10);
     }
+  } finally {
+    releaseRecoverySession(recovery);
   }
 }
 
@@ -207,79 +242,286 @@ function releaseLockFile(lockPath: string, token: string): void {
 }
 
 /**
- * Acquire the recovery mutex. Recovery of an abandoned recovery mutex uses an
- * atomic rename-replace, never a pathname unlink after a stale check, so a
- * live replacement can never be removed by a delayed recoverer.
+ * Stale-recovery mutual exclusion: candidate election.
+ *
+ * Why not a lock *file* stolen by rename? The previous protocol observed a
+ * stale recovery file, revalidated it, and then renamed a prepared temp file
+ * over it. Revalidation and rename are not atomic together: two contenders
+ * can both validate the same dead lock, the first publishes its live mutex,
+ * and the second's rename then overwrites that live mutex. Both believe they
+ * own recovery and both can replace the main lock and enter the protected
+ * callback. Token-checked release cannot repair this: the damage is the
+ * second contender's *acquisition* of a mutex that was already owned. Any
+ * protocol whose loser performs an unconditional rename/unlink on the shared
+ * pathname can move or delete a live successor's lock, so pathname stealing
+ * is unfixable in principle with link/unlink/rename alone.
+ *
+ * Election protocol instead (no contender ever touches another contender's
+ * file):
+ * - Each contender publishes exactly one uniquely named candidate file in
+ *   `${lock}.recover.d/` using open('wx') (which always succeeds on a unique
+ *   name; nobody can overwrite anybody else's candidate), writes
+ *   `pid\nstartMs\nrandom\n`, fsyncs, closes.
+ * - The recovery winner is the unique minimum by candidate mtime among
+ *   candidates whose PID is alive. mtime is kernel-assigned at
+ *   write/close time, so a candidate that completed publication earlier can
+ *   never sort after one that completed later. A later publisher therefore
+ *   can never win an election that an earlier, still-live publisher already
+ *   won or will win — this publish-order property is what makes agreement
+ *   safe: if X is inside recovery, X's candidate is visible and live in
+ *   every concurrent listing, and any later publisher sorts after X.
+ * - A candidate whose PID is dead is ignored (crash recovery) and may be
+ *   unlinked by anyone; unlinking it cannot affect its dead owner.
+ * - A partial/malformed candidate blocks election (conservative maybe-live)
+ *   until its mtime is older than the grace period, after which it is
+ *   abandoned. A stalled publisher that later completes its write gets a
+ *   fresh mtime, so it sorts after anyone who legitimately won meanwhile.
+ * - An exact mtime tie for the minimum yields no winner. With kernel
+ *   nanosecond timestamps this is practically unreachable; failing safe
+ *   (timeout) is preferable to electing two winners.
+ * - Releasing recovery unlinks only the releaser's own unique candidate
+ *   file, so delayed cleanup can never remove a successor's claim.
+ *
+ * Only the elected reclaimer replaces a stale main lock (by rename, which
+ * keeps the main pathname occupied), and it re-verifies election both before
+ * and after the rename. Everyone else waits for the main lock to change.
  */
-function tryAcquireRecoveryLock(recoveryPath: string): string | null {
-  const token = newLockToken();
-  if (createLockAtomically(recoveryPath, token)) return token;
+const RECOVERY_DIR_SUFFIX = '.recover.d';
+const CANDIDATE_PREFIX = 'c-';
+const TEST_BARRIER_ENV = 'DEJAVU_SPOOL_LOCK_TEST_BARRIER_DIR';
 
-  const snapshot = lockSnapshot(recoveryPath);
-  if (!isPosixLockStale(snapshot, RECOVERY_LOCK_GRACE_MS)) return null;
+interface RecoveryCandidate {
+  path: string;
+  name: string;
+  pid: number;
+  startMs: number;
+  token: string;
+  mtimeMs: number;
+}
 
-  // Re-read immediately before replacing: only abandon a mutex whose owner is
-  // still gone and whose token has not changed under us.
-  const confirmed = lockSnapshot(recoveryPath);
-  if (!confirmed || confirmed.token !== snapshot!.token || !isPosixLockStale(confirmed, RECOVERY_LOCK_GRACE_MS)) {
-    return null;
+interface RecoverySession {
+  dir: string;
+  path: string;
+  token: string;
+  barrierDone: boolean;
+}
+
+export interface RecoveryElection {
+  winner: RecoveryCandidate | null;
+  contenders: RecoveryCandidate[];
+  blocked: boolean;
+}
+
+function recoveryDirFor(lockPath: string): string {
+  return `${lockPath}${RECOVERY_DIR_SUFFIX}`;
+}
+
+function ensureRecoveryDir(lockPath: string): string {
+  const dir = recoveryDirFor(lockPath);
+  try {
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    return dir;
+  } catch (error) {
+    if (errorCode(error) !== 'EEXIST' && errorCode(error) !== 'ENOTDIR') throw error;
   }
-  replaceLockAtomically(recoveryPath, token);
-  const published = lockSnapshot(recoveryPath);
-  return published && published.token === token ? token : null;
+  // Something non-directory occupies the path (e.g. a foreign file). Only an
+  // aged file may be removed; a young one means another actor is mid-setup,
+  // so surface EEXIST and let the caller's retry loop wait.
+  const stat = statSync(dir);
+  if (stat.isDirectory()) return dir;
+  if (Date.now() - stat.mtimeMs > RECOVERY_LOCK_GRACE_MS) {
+    unlinkSync(dir);
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    return dir;
+  }
+  throw new Error(`Recovery path ${dir} is occupied by a non-directory file.`);
+}
+
+function parseRecoveryCandidate(content: string): { pid: number; startMs: number; token: string } | null {
+  const match = /^(\d+)\n(\d+)\n([0-9a-f]{16})\n?$/.exec(content);
+  if (!match) return null;
+  const pid = Number(match[1]);
+  const startMs = Number(match[2]);
+  if (!Number.isInteger(pid) || pid <= 0 || !Number.isInteger(startMs) || startMs <= 0) return null;
+  return { pid, startMs, token: match[3] };
 }
 
 /**
- * Reclaim a stale main lock while holding the recovery mutex.
- *
- * The replacement is an atomic rename over the old lock: the pathname is never
- * absent, so a concurrent first-writer-wins acquisition cannot observe a gap.
- * After publishing we verify both the main lock token and that we still own the
- * recovery mutex. Only the process that observes both can enter the protected
- * callback; a recoverer that lost the race releases its own token and retries.
+ * Publish this process's single recovery candidate. Publication completion
+ * time (the file mtime after write/close) is the election ordering key.
  */
-function tryReplaceStalePosixLock(lockPath: string, token: string, driver: string | null): boolean {
-  if (!driver) return false;
+function publishRecoveryCandidate(lockPath: string): RecoverySession {
+  const dir = ensureRecoveryDir(lockPath);
+  const random = randomBytes(8).toString('hex');
+  const token = `${process.pid}\n${Date.now()}\n${random}\n`;
+  const path = join(dir, `${CANDIDATE_PREFIX}${process.pid}-${random}`);
+  const fd = openSync(path, 'wx', 0o600);
   try {
-    const snapshot = lockSnapshot(lockPath);
-    if (!snapshot) return false;
-    if (!isPosixLockStale(snapshot, MALFORMED_LOCK_GRACE_MS)) return false;
-
-    // Re-check identity immediately before the atomic replace. The rename
-    // keeps the pathname occupied, so only recovery holders can change it.
-    const confirmed = lockSnapshot(lockPath);
-    if (!confirmed || confirmed.token !== snapshot.token) return false;
-    if (!isPosixLockStale(confirmed, MALFORMED_LOCK_GRACE_MS)) return false;
-
-    replaceLockAtomically(lockPath, token);
-    const publishedMain = lockSnapshot(lockPath);
-    const publishedDriver = lockSnapshot(`${lockPath}.recover`);
-    if (publishedMain?.token !== token || publishedDriver?.token !== driver) {
-      releaseLockFile(lockPath, token);
-      return false;
-    }
-    return true;
-  } finally {
-    releaseLockFile(`${lockPath}.recover`, driver);
+    writeAllSync(fd, token);
+    fsyncSync(fd);
+  } catch (error) {
+    try { closeSync(fd); } catch { /* ignore */ }
+    try { unlinkSync(path); } catch { /* ignore */ }
+    throw error;
   }
+  closeSync(fd);
+  return { dir, path, token, barrierDone: false };
+}
+
+/**
+ * Evaluate one listing of the recovery directory. Deterministic given the
+ * directory contents and PID liveness: the winner is the unique
+ * minimum-mtime live candidate, or null when blocked/tied/empty.
+ */
+function evaluateRecoveryCandidates(dir: string): RecoveryElection {
+  let names: string[];
+  try {
+    names = readdirSync(dir);
+  } catch {
+    return { winner: null, contenders: [], blocked: false };
+  }
+  const contenders: RecoveryCandidate[] = [];
+  let blocked = false;
+  for (const name of names) {
+    if (!name.startsWith(CANDIDATE_PREFIX)) continue;
+    const path = join(dir, name);
+    let stat;
+    try {
+      stat = statSync(path);
+    } catch {
+      continue; // Raced with the owner's release.
+    }
+    if (!stat.isFile()) continue;
+    let parsed: ReturnType<typeof parseRecoveryCandidate> = null;
+    try {
+      parsed = parseRecoveryCandidate(readFileSync(path, 'utf-8'));
+    } catch {
+      continue;
+    }
+    if (parsed && pidIsAlive(parsed.pid)) {
+      contenders.push({ path, name, pid: parsed.pid, startMs: parsed.startMs, token: parsed.token, mtimeMs: stat.mtimeMs });
+    } else if (parsed) {
+      // Dead owner's straggler: ignored for election, safe to unlink.
+      try { unlinkSync(path); } catch { /* ignore */ }
+    } else if (Date.now() - stat.mtimeMs <= RECOVERY_LOCK_GRACE_MS) {
+      blocked = true; // Partial write by a possibly-live publisher.
+    } else {
+      // Abandoned partial candidate (publisher crashed mid-write).
+      try { unlinkSync(path); } catch { /* ignore */ }
+    }
+  }
+  contenders.sort((a, b) => a.mtimeMs - b.mtimeMs || a.path.localeCompare(b.path));
+  const tied = contenders.length > 1 && contenders[0].mtimeMs === contenders[1].mtimeMs;
+  return { winner: blocked || tied || contenders.length === 0 ? null : contenders[0], contenders, blocked };
+}
+
+function isRecoveryWinner(session: RecoverySession): boolean {
+  return evaluateRecoveryCandidates(session.dir).winner?.path === session.path;
+}
+
+/** Release only our own candidate; delayed cleanup cannot harm a successor. */
+function releaseRecoverySession(session: RecoverySession | null): void {
+  if (!session) return;
+  try { unlinkSync(session.path); } catch { /* ignore */ }
+  try { rmdirSync(session.dir); } catch { /* ignore: not empty or already gone */ }
+}
+
+/**
+ * Test-only synchronization hook (isolated from production behavior): when
+ * DEJAVU_SPOOL_LOCK_TEST_BARRIER_DIR is set, a contender that has published
+ * its candidate signals readiness and waits for a `go` file. This lets tests
+ * deterministically pause every contender after stale observation and
+ * candidate publication, before the election decision. No-op otherwise.
+ */
+function testBarrierAfterPublish(session: RecoverySession): void {
+  const barrierDir = process.env[TEST_BARRIER_ENV];
+  if (!barrierDir) return;
+  try {
+    mkdirSync(barrierDir, { recursive: true, mode: 0o700 });
+    const stamp = `${process.pid}-${randomBytes(4).toString('hex')}`;
+    writeFileSyncForBarrier(join(barrierDir, `ready-${stamp}`));
+    const deadline = Date.now() + 15000;
+    while (!existsSync(join(barrierDir, 'go')) && Date.now() < deadline) {
+      Atomics.wait(lockWait, 0, 0, 5);
+    }
+  } catch {
+    // A broken test barrier must never break locking.
+  }
+}
+
+function writeFileSyncForBarrier(path: string): void {
+  const fd = openSync(path, 'wx', 0o600);
+  try {
+    writeAllSync(fd, 'ready\n');
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/**
+ * Reclaim a stale main (or Windows) lock while holding recovery election.
+ * The elected reclaimer is the only process that renames the main lock, and
+ * it re-verifies election before and after the rename. Rename keeps the main
+ * pathname occupied throughout, so the link-create fast path can never slip
+ * into a gap and create a second lock.
+ */
+function tryReplaceStalePosixLock(lockPath: string, token: string, session: RecoverySession | null): boolean {
+  if (!session) return false;
+  const snapshot = lockSnapshot(lockPath);
+  if (!snapshot) return false;
+  if (!isPosixLockStale(snapshot, MALFORMED_LOCK_GRACE_MS)) return false;
+
+  const confirmed = lockSnapshot(lockPath);
+  if (!confirmed || confirmed.token !== snapshot.token) return false;
+  if (!isPosixLockStale(confirmed, MALFORMED_LOCK_GRACE_MS)) return false;
+  if (!isRecoveryWinner(session)) return false;
+
+  replaceLockAtomically(lockPath, token);
+  const publishedMain = lockSnapshot(lockPath);
+  if (publishedMain?.token !== token || !isRecoveryWinner(session)) {
+    releaseLockFile(lockPath, token);
+    return false;
+  }
+  return true;
 }
 
 function acquireSpoolLockPosix(lockPath: string): string {
   const token = newLockToken();
-  const recoveryPath = `${lockPath}.recover`;
   const deadline = Date.now() + LOCK_TIMEOUT_MS;
-  while (true) {
-    if (createLockAtomically(lockPath, token)) return token;
+  let recovery: RecoverySession | null = null;
+  try {
+    while (true) {
+      if (createLockAtomically(lockPath, token)) return token;
 
-    const snapshot = lockSnapshot(lockPath);
-    if (isPosixLockStale(snapshot, MALFORMED_LOCK_GRACE_MS)) {
-      const driver = tryAcquireRecoveryLock(recoveryPath);
-      if (tryReplaceStalePosixLock(lockPath, token, driver)) return token;
+      const snapshot = lockSnapshot(lockPath);
+      if (isPosixLockStale(snapshot, MALFORMED_LOCK_GRACE_MS)) {
+        recovery ??= publishRecoveryCandidate(lockPath);
+        if (!recovery.barrierDone) {
+          testBarrierAfterPublish(recovery);
+          recovery.barrierDone = true;
+        }
+        if (tryReplaceStalePosixLock(lockPath, token, recovery)) return token;
+      }
+      if (Date.now() >= deadline) throw new Error(`Timed out waiting for spool lock ${lockPath}.`);
+      Atomics.wait(lockWait, 0, 0, 10);
     }
-    if (Date.now() >= deadline) throw new Error(`Timed out waiting for spool lock ${lockPath}.`);
-    Atomics.wait(lockWait, 0, 0, 10);
+  } finally {
+    releaseRecoverySession(recovery);
   }
 }
+
+/**
+ * Test-only surface (see testBarrierAfterPublish): lets deterministic
+ * concurrency tests exercise token-checked release and election evaluation
+ * directly. Not part of the production locking path.
+ */
+export const spoolLockTestHooks = {
+  releaseLockFile,
+  evaluateRecoveryCandidates: (lockPath: string): RecoveryElection =>
+    evaluateRecoveryCandidates(recoveryDirFor(lockPath)),
+  recoveryDirFor,
+};
 
 export function withSpoolLockSync<T>(spoolPath: string, operation: () => T): T {
   const lockPath = `${spoolPath}.lock`;

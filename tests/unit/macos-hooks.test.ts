@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { spawn, spawnSync } from 'child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, unlinkSync, writeFileSync } from 'fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, unlinkSync, utimesSync, writeFileSync } from 'fs';
 import { dirname, join } from 'path';
 import { pathToFileURL } from 'url';
 import { tmpdir } from 'os';
@@ -547,6 +547,96 @@ describe.runIf(process.platform === 'darwin')('macOS shell hooks and integration
     }
   });
 
+  it('serializes competing generated helpers racing stale-lock recovery', async () => {
+    enableMacShellHooks({ shells: ['zsh'], home, env: process.env });
+    const paths = getMacShellPaths();
+    const barrierDir = join(root, 'helper-barrier');
+    const helpers: ReturnType<typeof spawn>[] = [];
+    const exits: Promise<number | null>[] = [];
+    let gateCandidate: string | null = null;
+    try {
+      const deadPid = () => {
+        const exited = spawnSync(process.execPath, ['-e', 'process.exit(0)']);
+        if (!exited.pid) throw new Error('failed to obtain exited pid');
+        return exited.pid;
+      };
+      // Stale main lock forces every helper through recovery election.
+      writeFileSync(`${paths.logPath}.lock`, `${deadPid()}\n0123456789abcdef\n`, 'utf-8');
+      // Recovery directory: two dead-owner stragglers (must be ignored and
+      // cleaned up) plus a live gate candidate owned by this parent process
+      // with the oldest mtime. The gate deterministically blocks election —
+      // keeping the main lock stale — until every helper has published its
+      // own candidate and reached the test barrier.
+      const recoveryDir = `${paths.logPath}.lock.recover.d`;
+      mkdirSync(recoveryDir, { recursive: true });
+      for (let i = 0; i < 2; i++) {
+        const pid = deadPid();
+        const rand = `${pid}`.padStart(16, '0');
+        const stale = join(recoveryDir, `c-${pid}-${rand}`);
+        writeFileSync(stale, `${pid}\n${Date.now() - 60000}\n${rand}\n`, 'utf-8');
+        const old = new Date(Date.now() - 60000);
+        utimesSync(stale, old, old);
+      }
+      const gateRand = 'abcdef0123456789';
+      gateCandidate = join(recoveryDir, `c-${process.pid}-${gateRand}`);
+      writeFileSync(gateCandidate, `${process.pid}\n${Date.now() - 60000}\n${gateRand}\n`, 'utf-8');
+      const gateTime = new Date(Date.now() - 60000);
+      utimesSync(gateCandidate, gateTime, gateTime);
+
+      const commands = ['echo helper-a', 'echo helper-b', 'echo helper-c', 'echo helper-d'];
+      for (const command of commands) {
+        const helper = spawn(process.execPath, [paths.helperPath, 'command'], {
+          env: {
+            ...process.env,
+            DEJAVU_SPOOL_LOCK_TEST_BARRIER_DIR: barrierDir,
+            DEJAVU_SESSION: 's',
+            DEJAVU_SHELL: 'zsh',
+            DEJAVU_CWD: home,
+            DEJAVU_COMMAND: command,
+          },
+          stdio: ['ignore', 'ignore', 'pipe'],
+        });
+        helpers.push(helper);
+        exits.push(new Promise<number | null>((resolve, reject) => {
+          helper.on('error', reject);
+          helper.on('close', resolve);
+        }));
+      }
+
+      // All four helpers have observed the stale main lock, published their
+      // recovery candidates, and are paused before the election decision.
+      const readyDeadline = Date.now() + 10000;
+      while (!(existsSync(barrierDir) && readdirSync(barrierDir).filter((n) => n.startsWith('ready-')).length === commands.length)) {
+        if (Date.now() >= readyDeadline) throw new Error('helpers did not all reach the recovery barrier');
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+      // Nobody may have appended while the gate holds recovery.
+      expect(existsSync(paths.logPath)).toBe(false);
+
+      // Release gate and barrier together: helpers now race the election.
+      unlinkSync(gateCandidate);
+      gateCandidate = null;
+      mkdirSync(barrierDir, { recursive: true });
+      writeFileSync(join(barrierDir, 'go'), 'go');
+
+      const codes = await Promise.all(exits);
+      expect(codes).toEqual([0, 0, 0, 0]);
+
+      const lines = readFileSync(paths.logPath, 'utf-8').trim().split('\n');
+      expect(lines).toHaveLength(commands.length);
+      const records = lines.map((line) => JSON.parse(line) as Record<string, unknown>);
+      expect(records.map((record) => record.command).sort()).toEqual([...commands].sort());
+      expect(existsSync(`${paths.logPath}.lock`)).toBe(false);
+      const remaining = existsSync(recoveryDir) ? readdirSync(recoveryDir).filter((n) => n.startsWith('c-')) : [];
+      expect(remaining).toEqual([]);
+    } finally {
+      try { if (gateCandidate) unlinkSync(gateCandidate); } catch { /* ignore */ }
+      try { mkdirSync(barrierDir, { recursive: true }); writeFileSync(join(barrierDir, 'go'), 'go'); } catch { /* ignore */ }
+      for (const helper of helpers) helper.kill();
+      await Promise.allSettled(exits);
+    }
+  }, 30000);
+
   it('executes the zsh hook end-to-end when zsh is installed', () => {
     const probe = spawnSync('zsh', ['--version'], { encoding: 'utf-8' });
     if (probe.status !== 0) return;
@@ -575,6 +665,12 @@ describe.runIf(process.platform === 'darwin')('macOS shell hooks and integration
     // change saved while an event is pending still prevents capture.
     expect(helper).toContain('withSpoolLock');
     expect(helper).toContain('captureAllowed(config)');
+    // Recovery uses candidate election (mirrors src/shell/spoolLock.ts), never
+    // rename-stealing a live recovery mutex.
+    expect(helper).toContain('publishRecoveryCandidate');
+    expect(helper).toContain('evaluateCandidates');
+    expect(helper).toContain(".recover.d");
+    expect(helper).not.toContain('acquireRecoveryLock');
     expect(helper).toContain('[REDACTED]');
     expect(helper).not.toContain('process.stdout.write');
   });

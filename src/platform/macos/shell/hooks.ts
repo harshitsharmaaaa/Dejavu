@@ -94,15 +94,15 @@ function shellDoubleQuoteEscape(value: string): string {
 export function buildHookHelper(paths: MacShellPaths = getMacShellPaths()): string {
   return String.raw`#!/usr/bin/env node
 // DEJAVU shell hook helper (macOS). Generated automatically. Do not edit.
-import { appendFileSync, closeSync, existsSync, fsyncSync, linkSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeSync } from 'node:fs';
+import { appendFileSync, closeSync, existsSync, fsyncSync, linkSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmdirSync, statSync, unlinkSync, writeSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
-import { dirname } from 'node:path';
+import { dirname, join } from 'node:path';
 
 const LOG_PATH = ${JSON.stringify(paths.logPath)};
 const PAUSE_PATH = ${JSON.stringify(paths.pausePath)};
 const CONFIG_PATH = ${JSON.stringify(getConfigPath())};
 const LOCK_PATH = LOG_PATH + '.lock';
-const RECOVERY_PATH = LOCK_PATH + '.recover';
+const RECOVERY_DIR = LOCK_PATH + '.recover.d';
 const MALFORMED_LOCK_GRACE_MS = 2000;
 const RECOVERY_LOCK_GRACE_MS = 2000;
 const LOCK_TIMEOUT_MS = 30000;
@@ -277,62 +277,186 @@ function newToken() {
   return process.pid + '\n' + randomBytes(8).toString('hex') + '\n';
 }
 
-function acquireRecoveryLock() {
-  const token = newToken();
-  if (publishLock(RECOVERY_PATH, token)) return token;
-  const snapshot = readLock(RECOVERY_PATH);
-  if (!lockIsStale(snapshot, RECOVERY_LOCK_GRACE_MS)) return null;
-  const confirmed = readLock(RECOVERY_PATH);
-  if (!confirmed || confirmed.token !== snapshot.token || !lockIsStale(confirmed, RECOVERY_LOCK_GRACE_MS)) return null;
-  replaceLock(RECOVERY_PATH, token);
-  const published = readLock(RECOVERY_PATH);
-  return published && published.token === token ? token : null;
+// Stale-recovery mutual exclusion mirrors src/shell/spoolLock.ts exactly:
+// candidate election, never pathname stealing. The previous protocol
+// revalidated a stale recovery file and then renamed over it; two contenders
+// could both pass revalidation, and the second rename overwrote the first
+// contender's live recovery mutex, letting both enter the protected section.
+// Here every contender publishes one uniquely named candidate with
+// open('wx') — nobody can overwrite another's candidate — and the unique
+// minimum-mtime live candidate wins. Candidate mtime is kernel-assigned at
+// write completion, so a later publisher can never outrank an earlier live
+// publisher. Dead-PID candidates are ignored (crash recovery); partial
+// candidates block until aged out; an exact mtime tie elects nobody.
+// Release unlinks only the releaser's own candidate file.
+function ensureRecoveryDir() {
+  try {
+    mkdirSync(RECOVERY_DIR, { recursive: true, mode: 0o700 });
+    return RECOVERY_DIR;
+  } catch (error) {
+    if (errorCode(error) !== 'EEXIST' && errorCode(error) !== 'ENOTDIR') throw error;
+  }
+  const stat = statSync(RECOVERY_DIR);
+  if (stat.isDirectory()) return RECOVERY_DIR;
+  if (Date.now() - stat.mtimeMs > RECOVERY_LOCK_GRACE_MS) {
+    unlinkSync(RECOVERY_DIR);
+    mkdirSync(RECOVERY_DIR, { recursive: true, mode: 0o700 });
+    return RECOVERY_DIR;
+  }
+  throw new Error('Recovery path occupied by a non-directory file.');
 }
 
-function replaceStaleLock(token, driver) {
-  if (!driver) return false;
+function parseCandidate(content) {
+  const match = /^(\d+)\n(\d+)\n([0-9a-f]{16})\n?$/.exec(content);
+  if (!match) return null;
+  const pid = Number(match[1]);
+  const startMs = Number(match[2]);
+  if (!Number.isInteger(pid) || pid <= 0 || !Number.isInteger(startMs) || startMs <= 0) return null;
+  return { pid, startMs, token: match[3] };
+}
+
+function publishRecoveryCandidate() {
+  const dir = ensureRecoveryDir();
+  const rand = randomBytes(8).toString('hex');
+  const token = process.pid + '\n' + Date.now() + '\n' + rand + '\n';
+  const path = join(dir, 'c-' + process.pid + '-' + rand);
+  const fd = openSync(path, 'wx', 0o600);
   try {
-    const snapshot = readLock(LOCK_PATH);
-    if (!lockIsStale(snapshot, MALFORMED_LOCK_GRACE_MS)) return false;
-    const confirmed = readLock(LOCK_PATH);
-    if (!confirmed || confirmed.token !== snapshot.token || !lockIsStale(confirmed, MALFORMED_LOCK_GRACE_MS)) return false;
-    replaceLock(LOCK_PATH, token);
-    const publishedMain = readLock(LOCK_PATH);
-    const publishedDriver = readLock(RECOVERY_PATH);
-    if (!publishedMain || publishedMain.token !== token || !publishedDriver || publishedDriver.token !== driver) {
-      releaseLock(LOCK_PATH, token);
-      return false;
-    }
-    return true;
-  } finally {
-    releaseLock(RECOVERY_PATH, driver);
+    writeAll(fd, token);
+    fsyncSync(fd);
+  } catch (error) {
+    try { closeSync(fd); } catch { /* ignore */ }
+    try { unlinkSync(path); } catch { /* ignore */ }
+    throw error;
   }
+  closeSync(fd);
+  return { dir, path, token, barrierDone: false };
+}
+
+function evaluateCandidates(dir) {
+  let names;
+  try {
+    names = readdirSync(dir);
+  } catch {
+    return { winnerPath: null, blocked: false };
+  }
+  const contenders = [];
+  let blocked = false;
+  for (const name of names) {
+    if (!name.startsWith('c-')) continue;
+    const path = join(dir, name);
+    let stat;
+    try {
+      stat = statSync(path);
+    } catch {
+      continue;
+    }
+    if (!stat.isFile()) continue;
+    let parsed = null;
+    try {
+      parsed = parseCandidate(readFileSync(path, 'utf8'));
+    } catch {
+      continue;
+    }
+    if (parsed && pidIsAlive(parsed.pid)) {
+      contenders.push({ path, mtimeMs: stat.mtimeMs });
+    } else if (parsed) {
+      try { unlinkSync(path); } catch { /* ignore */ }
+    } else if (Date.now() - stat.mtimeMs <= RECOVERY_LOCK_GRACE_MS) {
+      blocked = true;
+    } else {
+      try { unlinkSync(path); } catch { /* ignore */ }
+    }
+  }
+  contenders.sort(function (a, b) { return a.mtimeMs - b.mtimeMs || (a.path < b.path ? -1 : 1); });
+  const tied = contenders.length > 1 && contenders[0].mtimeMs === contenders[1].mtimeMs;
+  return { winnerPath: blocked || tied || contenders.length === 0 ? null : contenders[0].path, blocked };
+}
+
+function isRecoveryWinner(session) {
+  return evaluateCandidates(session.dir).winnerPath === session.path;
+}
+
+function releaseRecoverySession(session) {
+  if (!session) return;
+  try { unlinkSync(session.path); } catch { /* ignore */ }
+  try { rmdirSync(session.dir); } catch { /* ignore: not empty or already gone */ }
+}
+
+// Test-only barrier (no-op unless DEJAVU_SPOOL_LOCK_TEST_BARRIER_DIR is set):
+// pause after candidate publication, before the election decision, so tests
+// can release all contenders simultaneously. Mirrors spoolLock.ts.
+function testBarrierAfterPublish(session) {
+  const barrierDir = process.env.DEJAVU_SPOOL_LOCK_TEST_BARRIER_DIR;
+  if (!barrierDir) return;
+  try {
+    mkdirSync(barrierDir, { recursive: true, mode: 0o700 });
+    const stamp = process.pid + '-' + randomBytes(4).toString('hex');
+    const fd = openSync(join(barrierDir, 'ready-' + stamp), 'wx', 0o600);
+    try {
+      writeAll(fd, 'ready\n');
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+    const deadline = Date.now() + 15000;
+    while (!existsSync(join(barrierDir, 'go')) && Date.now() < deadline) {
+      Atomics.wait(LOCK_WAIT, 0, 0, 5);
+    }
+  } catch {
+    // A broken test barrier must never break locking.
+  }
+}
+
+function replaceStaleLock(token, session) {
+  if (!session) return false;
+  const snapshot = readLock(LOCK_PATH);
+  if (!lockIsStale(snapshot, MALFORMED_LOCK_GRACE_MS)) return false;
+  const confirmed = readLock(LOCK_PATH);
+  if (!confirmed || confirmed.token !== snapshot.token || !lockIsStale(confirmed, MALFORMED_LOCK_GRACE_MS)) return false;
+  if (!isRecoveryWinner(session)) return false;
+  replaceLock(LOCK_PATH, token);
+  const publishedMain = readLock(LOCK_PATH);
+  if (!publishedMain || publishedMain.token !== token || !isRecoveryWinner(session)) {
+    releaseLock(LOCK_PATH, token);
+    return false;
+  }
+  return true;
 }
 
 function withSpoolLock(operation) {
   const token = newToken();
   const deadline = Date.now() + LOCK_TIMEOUT_MS;
   let acquired = false;
-  while (true) {
-    if (publishLock(LOCK_PATH, token)) {
-      acquired = true;
-      break;
-    }
-    const snapshot = readLock(LOCK_PATH);
-    if (lockIsStale(snapshot, MALFORMED_LOCK_GRACE_MS)) {
-      const driver = acquireRecoveryLock();
-      if (replaceStaleLock(token, driver)) {
+  let recovery = null;
+  try {
+    while (true) {
+      if (publishLock(LOCK_PATH, token)) {
         acquired = true;
         break;
       }
+      const snapshot = readLock(LOCK_PATH);
+      if (lockIsStale(snapshot, MALFORMED_LOCK_GRACE_MS)) {
+        if (!recovery) recovery = publishRecoveryCandidate();
+        if (!recovery.barrierDone) {
+          testBarrierAfterPublish(recovery);
+          recovery.barrierDone = true;
+        }
+        if (replaceStaleLock(token, recovery)) {
+          acquired = true;
+          break;
+        }
+      }
+      if (Date.now() >= deadline) return false;
+      Atomics.wait(LOCK_WAIT, 0, 0, 10);
     }
-    if (Date.now() >= deadline) return false;
-    Atomics.wait(LOCK_WAIT, 0, 0, 10);
-  }
-  try {
-    return operation();
+    try {
+      return operation();
+    } finally {
+      if (acquired) releaseLock(LOCK_PATH, token);
+    }
   } finally {
-    if (acquired) releaseLock(LOCK_PATH, token);
+    releaseRecoverySession(recovery);
   }
 }
 
