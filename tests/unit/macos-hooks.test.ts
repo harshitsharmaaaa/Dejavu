@@ -29,6 +29,42 @@ function runHelper(kind: string, env: Record<string, string> = {}) {
   });
 }
 
+/**
+ * Hold the package's POSIX spool lock in a child process until `release`
+ * exists. The helper under test must wait for the same lock file.
+ */
+function holdSpoolLock(logPath: string, entered: string, release: string) {
+  const lockModuleUrl = pathToFileURL(join(process.cwd(), 'src', 'shell', 'spoolLock.ts')).href;
+  const script = `
+import { withSpoolLockSync } from ${JSON.stringify(lockModuleUrl)};
+import { existsSync, writeFileSync } from 'node:fs';
+const wait = new Int32Array(new SharedArrayBuffer(4));
+withSpoolLockSync(process.argv[1], () => {
+  writeFileSync(process.argv[2], 'held');
+  while (!existsSync(process.argv[3])) Atomics.wait(wait, 0, 0, 5);
+});
+`;
+  const holder = spawn(process.execPath, [
+    '--experimental-strip-types', '--no-warnings', '--input-type=module', '-e', script,
+    logPath, entered, release,
+  ], { stdio: ['ignore', 'ignore', 'pipe'] });
+  let stderr = '';
+  holder.stderr.on('data', (chunk: Buffer) => { stderr += chunk.toString('utf-8'); });
+  const exit = new Promise<number | null>((resolve, reject) => {
+    holder.on('error', reject);
+    holder.on('close', resolve);
+  });
+  return { holder, exit, stderr: () => stderr };
+}
+
+async function waitForFile(path: string, timeoutMs: number, describeFailure: () => string): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!existsSync(path)) {
+    if (Date.now() >= deadline) throw new Error(describeFailure());
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+}
+
 describe.runIf(process.platform === 'darwin')('macOS shell hooks and integration', () => {
   let root: string;
   let appData: string;
@@ -433,33 +469,10 @@ describe.runIf(process.platform === 'darwin')('macOS shell hooks and integration
     const paths = getMacShellPaths();
     const entered = join(root, 'lock-entered');
     const release = join(root, 'lock-release');
-    const lockModuleUrl = pathToFileURL(join(process.cwd(), 'src', 'shell', 'spoolLock.ts')).href;
-    const script = `
-import { withSpoolLockSync } from ${JSON.stringify(lockModuleUrl)};
-import { existsSync, writeFileSync } from 'node:fs';
-const wait = new Int32Array(new SharedArrayBuffer(4));
-withSpoolLockSync(process.argv[1], () => {
-  writeFileSync(process.argv[2], 'held');
-  while (!existsSync(process.argv[3])) Atomics.wait(wait, 0, 0, 5);
-});
-`;
-    const holder = spawn(process.execPath, [
-      '--experimental-strip-types', '--no-warnings', '--input-type=module', '-e', script,
-      paths.logPath, entered, release,
-    ], { stdio: ['ignore', 'ignore', 'pipe'] });
-    let holderError = '';
-    holder.stderr.on('data', (chunk: Buffer) => { holderError += chunk.toString('utf-8'); });
-    const holderExit = new Promise<number | null>((resolve, reject) => {
-      holder.on('error', reject);
-      holder.on('close', resolve);
-    });
+    const { exit } = holdSpoolLock(paths.logPath, entered, release);
     let helper: ReturnType<typeof spawn> | null = null;
     try {
-      const deadline = Date.now() + 5000;
-      while (!existsSync(entered)) {
-        if (Date.now() >= deadline) throw new Error(`lock holder never started: ${holderError}`);
-        await new Promise((resolve) => setTimeout(resolve, 5));
-      }
+      await waitForFile(entered, 5000, () => 'lock holder never started');
 
       helper = spawn(process.execPath, [paths.helperPath, 'command'], {
         env: {
@@ -471,20 +484,64 @@ withSpoolLockSync(process.argv[1], () => {
         },
         stdio: 'ignore',
       });
+      const helperDone = new Promise<number | null>((resolve, reject) => {
+        helper!.on('error', reject);
+        helper!.on('close', resolve);
+      });
       // The helper must block on ${log}.lock instead of appending immediately.
       await new Promise((resolve) => setTimeout(resolve, 200));
       expect(existsSync(paths.logPath)).toBe(false);
 
       writeFileSync(release, 'release');
-      await holderExit;
+      await exit;
+      await helperDone;
+      expect(readFileSync(paths.logPath, 'utf-8')).toContain('echo locked');
+    } finally {
+      try { writeFileSync(release, 'release'); } catch { /* already released */ }
+      await exit.catch(() => undefined);
+      helper?.kill();
+    }
+  });
+
+  it('re-checks privacy state after acquiring the spool lock', async () => {
+    enableMacShellHooks({ shells: ['zsh'], home, env: process.env });
+    const paths = getMacShellPaths();
+    const entered = join(root, 'reload-entered');
+    const release = join(root, 'reload-release');
+    const { exit } = holdSpoolLock(paths.logPath, entered, release);
+    let helper: ReturnType<typeof spawn> | null = null;
+    try {
+      await waitForFile(entered, 5000, () => 'lock holder never started');
+      helper = spawn(process.execPath, [paths.helperPath, 'command'], {
+        env: {
+          ...process.env,
+          DEJAVU_SESSION: 's',
+          DEJAVU_SHELL: 'zsh',
+          DEJAVU_CWD: home,
+          DEJAVU_COMMAND: 'echo opted-out',
+        },
+        stdio: 'ignore',
+      });
+      // The helper has read an enabled config and is waiting for the lock.
+      // Opt out while it waits: it must reload config inside the lock and drop
+      // the event instead of writing one last record after the user disabled
+      // tracking.
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      expect(helper.exitCode).toBeNull();
+      const config = loadConfig();
+      config.tracking.enabled = false;
+      saveConfig(config);
+
+      writeFileSync(release, 'release');
+      await exit;
       await new Promise<void>((resolve, reject) => {
         helper!.on('error', reject);
         helper!.on('close', () => resolve());
       });
-      expect(readFileSync(paths.logPath, 'utf-8')).toContain('echo locked');
+      expect(existsSync(paths.logPath)).toBe(false);
     } finally {
       try { writeFileSync(release, 'release'); } catch { /* already released */ }
-      await holderExit.catch(() => undefined);
+      await exit.catch(() => undefined);
       helper?.kill();
     }
   });
