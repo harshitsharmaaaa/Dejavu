@@ -344,7 +344,7 @@ describe.runIf(process.platform === 'darwin')('macOS shell hooks and integration
         `writeFileSync(${JSON.stringify(started)}, 'started');`,
         `pauseMacShellTracking();`,
       ].join('\n'), 'utf-8');
-      const child = spawn(join(process.cwd(), 'node_modules', '.bin', 'vite-node'), [scriptPath], {
+      const child = spawn(process.execPath, [join(process.cwd(), 'node_modules', 'vite-node', 'vite-node.mjs'), scriptPath], {
         env: process.env,
         stdio: 'ignore',
       });
@@ -389,7 +389,7 @@ describe.runIf(process.platform === 'darwin')('macOS shell hooks and integration
         `writeFileSync(${JSON.stringify(started)}, 'started');`,
         `disableMacShellHooks();`,
       ].join('\n'), 'utf-8');
-      const child = spawn(join(process.cwd(), 'node_modules', '.bin', 'vite-node'), [scriptPath], {
+      const child = spawn(process.execPath, [join(process.cwd(), 'node_modules', 'vite-node', 'vite-node.mjs'), scriptPath], {
         env: process.env,
         stdio: 'ignore',
       });

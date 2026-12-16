@@ -604,7 +604,7 @@ describe('macOS LaunchAgent plist (pure)', () => {
     const spawnEnable = (name: string) => {
       const started = join(root, `started-${name}`);
       const out = join(root, `out-${name}.json`);
-      const child = spawn(join(process.cwd(), 'node_modules', '.bin', 'vite-node'), [
+      const child = spawn(process.execPath, [join(process.cwd(), 'node_modules', 'vite-node', 'vite-node.mjs'),
         script, name, name, logFile, releaseFile, started, out,
       ], { env: process.env, stdio: 'ignore' });
       const exit = new Promise<number | null>((resolve, reject) => {

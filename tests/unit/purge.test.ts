@@ -189,7 +189,7 @@ withSpoolLockSync(process.argv[1], () => {
           `writeFileSync(${JSON.stringify(started)}, 'started');`,
           `await runCli(['purge', '--yes']);`,
         ].join('\n'), 'utf-8');
-        purgeChild = spawn(join(process.cwd(), 'node_modules', '.bin', 'vite-node'), [purgeScriptPath], {
+        purgeChild = spawn(process.execPath, [join(process.cwd(), 'node_modules', 'vite-node', 'vite-node.mjs'), purgeScriptPath], {
           env: process.env,
           stdio: 'ignore',
         });
