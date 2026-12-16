@@ -53,16 +53,27 @@ export function registerShellCommand(program: Command): void {
     .command('disable')
     .description(`Disable ${label} activity tracking and remove profile snippets.`)
     .action(async () => {
-      const changed = adapter.shellIntegration.disable();
-      console.log(`${label} integration removed from ${changed.length} profile(s).`);
-      console.log('Profile backups (.dejavu-backup) remain available.');
+      try {
+        const changed = adapter.shellIntegration.disable();
+        console.log(`${label} integration removed from ${changed.length} profile(s).`);
+        console.log('Profile backups (.dejavu-backup) remain available.');
+      } catch (error) {
+        console.error(`${label} integration could not be disabled: ${(error as Error).message}`);
+        process.exitCode = 1;
+      }
     });
 
   shell
     .command('pause')
     .description(`Pause ${label} activity tracking without uninstalling it.`)
     .action(async () => {
-      adapter.shellIntegration.pause();
+      try {
+        adapter.shellIntegration.pause();
+      } catch (error) {
+        console.error(`${label} tracking could not be paused: ${(error as Error).message}`);
+        process.exitCode = 1;
+        return;
+      }
       console.log(`${label} tracking PAUSED.`);
       console.log('New terminal commands will not be collected until resumed.');
     });
@@ -98,6 +109,9 @@ export function registerShellCommand(program: Command): void {
       console.log('  Enabled profiles:   ' + (status.enabledProfiles.length > 0 ? status.enabledProfiles.join(', ') : 'none'));
       if (status.enabledShells.length > 0) {
         console.log('  Enabled shells:     ' + status.enabledShells.join(', '));
+      }
+      if (status.controlWarning) {
+        console.log('  Warning:            ' + status.controlWarning);
       }
     });
 

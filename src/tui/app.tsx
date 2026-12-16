@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useReducer, useState } from 'react';
 import { render, useApp, useInput, useWindowSize } from 'ink';
 import { getPlatformAdapter } from '../platform/index.js';
-import { loadSnapshot, searchStore } from './data/queries.js';
+import { loadSnapshot, refreshDiagnosticsProbe, searchStore } from './data/queries.js';
 import { computeLayout, clampCursor } from './lib/layout.js';
 import {
   initialNavigationState,
@@ -278,13 +278,19 @@ export function Dashboard(): React.JSX.Element {
   useEffect(() => {
     let cancelled = false;
     setLoading(true);
-    const timer = setTimeout(() => {
+    const load = (): void => {
       const snapshot = loadSnapshot();
       if (!cancelled) {
         setData(snapshot);
         setLoading(false);
       }
-    }, 0);
+    };
+    const timer = setTimeout(load, 0);
+    // Process-based diagnostics are collected asynchronously and folded into
+    // the next snapshot, keeping loadSnapshot() free of blocking probes.
+    void refreshDiagnosticsProbe().then(() => {
+      if (!cancelled) load();
+    });
     return () => {
       cancelled = true;
       clearTimeout(timer);

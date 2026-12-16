@@ -576,25 +576,19 @@ withSpoolLockSync(spoolPath, () => {
     }
   });
 
-  it('never displaces a live main-lock owner even with the oldest recovery candidate', async () => {
+  it('never displaces a live main-lock owner even when the contender can win election', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'dejavu-live-owner-backstop-'));
     const spoolPath = join(dir, 'spool.jsonl');
     const lockPath = `${spoolPath}.lock`;
+    const barrierDir = join(dir, 'barrier');
     const children: ReturnType<typeof spawnLockScriptChild>[] = [];
     let sleeper: ReturnType<typeof spawnLockScriptChild> | null = null;
     try {
       writeFileSync(spoolPath, '', 'utf-8');
-      sleeper = spawnLockScriptChild('setInterval(() => {}, 1000);', []);
-      children.push(sleeper);
-      const sleeperPid = sleeper.child.pid;
-      if (!sleeperPid) throw new Error('sleeper has no pid');
-      // Live owner: main lock token names the sleeper PID, and the sleeper
-      // also holds the oldest recovery candidate, so it would win any
-      // election. The contender must still not enter while it lives: the
-      // PID-staleness gate independently blocks main-lock replacement.
-      writeFileSync(lockPath, `${sleeperPid}\n0123456789abcdef\n`, 'utf-8');
-      seedRecoveryCandidate(lockPath, sleeperPid, new Date(Date.now() - 60000));
-
+      // Contender starts against a stale main token, publishes its recovery
+      // candidate (so it is the only candidate and would win election), then
+      // pauses at the after-publish barrier before the election decision.
+      seedStaleMainLock(spoolPath);
       const contender = spawnLockScriptChild(`
 import { withSpoolLockSync } from ${JSON.stringify(lockModuleUrl)};
 import { existsSync, writeFileSync } from 'node:fs';
@@ -605,17 +599,29 @@ withSpoolLockSync(spoolPath, () => {
   writeFileSync(workDir + '/entered', 'inside');
   while (!existsSync(workDir + '/release')) Atomics.wait(wait, 0, 0, 5);
 });
-`, [spoolPath, dir]);
+`, [spoolPath, dir], { DEJAVU_SPOOL_LOCK_TEST_BARRIER_DIR: barrierDir });
       children.push(contender);
+      await waitForCondition(
+        () => existsSync(barrierDir) && readdirSync(barrierDir).some((n) => n.startsWith('ready-')),
+        'contender to publish its candidate and pause before election',
+      );
 
-      // Bounded observation window: entry is impossible while the owner PID
-      // is alive (not merely unlikely), so this cannot pass spuriously.
+      // A live owner now holds the main lock. The contender would win
+      // election (it is the only candidate) but must not replace the live
+      // owner's token: the PID-staleness gate is independent of election.
+      sleeper = spawnLockScriptChild('setInterval(() => {}, 1000);', []);
+      children.push(sleeper);
+      const sleeperPid = sleeper.child.pid;
+      if (!sleeperPid) throw new Error('sleeper has no pid');
+      const liveToken = `${sleeperPid}\n0123456789abcdef\n`;
+      writeFileSync(lockPath, liveToken, 'utf-8');
+      writeFileSync(join(barrierDir, 'go'), 'go');
+
       await new Promise((resolve) => setTimeout(resolve, 800));
       expect(existsSync(join(dir, 'entered'))).toBe(false);
-      expect(readFileSync(lockPath, 'utf-8')).toBe(`${sleeperPid}\n0123456789abcdef\n`);
+      expect(readFileSync(lockPath, 'utf-8')).toBe(liveToken);
 
-      // Owner crash: successor recovers (dead candidate ignored, stale main
-      // replaced) and enters exactly once.
+      // Owner crash: the same contender now legitimately recovers.
       sleeper.child.kill('SIGKILL');
       await sleeper.exit;
       await waitForCondition(() => existsSync(join(dir, 'entered')), 'contender to recover after owner crash');
@@ -625,6 +631,112 @@ withSpoolLockSync(spoolPath, () => {
       expect(existsSync(lockPath)).toBe(false);
       expect(listCandidateFiles(lockPath)).toEqual([]);
     } finally {
+      try { mkdirSync(barrierDir, { recursive: true }); writeFileSync(join(barrierDir, 'go'), 'go'); } catch { /* ignore */ }
+      try { writeFileSync(join(dir, 'release'), 'release'); } catch { /* ignore */ }
+      for (const c of children) {
+        c.child.kill();
+        await c.exit.catch(() => undefined);
+      }
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 30000);
+
+  it('blocks election on non-ENOENT candidate read errors instead of omitting the contender', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'dejavu-election-blocked-'));
+    try {
+      const lockPath = join(dir, 'spool.jsonl.lock');
+      const live = seedRecoveryCandidate(lockPath, process.pid, new Date(Date.now() - 1000));
+      // A directory where a candidate file is expected: reading it fails
+      // with a non-ENOENT error, which must block election rather than
+      // silently omit a possibly-live contender.
+      mkdirSync(join(spoolLockTestHooks.recoveryDirFor(lockPath), 'c-bogus'));
+      const election = spoolLockTestHooks.evaluateRecoveryCandidates(lockPath);
+      expect(election.blocked).toBe(true);
+      expect(election.winner).toBeNull();
+      expect(existsSync(live)).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('surfaces lock-release failures without masking callback errors', async () => {
+    const { withSpoolLockSync } = await import('../../src/shell/spoolLock.js');
+    const dir = mkdtempSync(join(tmpdir(), 'dejavu-release-failure-'));
+    try {
+      const spoolPath = join(dir, 'spool.jsonl');
+      const lockPath = `${spoolPath}.lock`;
+      const swapLockForDirectory = (): void => {
+        rmSync(lockPath, { force: true });
+        mkdirSync(lockPath);
+      };
+
+      // Callback succeeds but release fails: wrapper must not report success.
+      expect(() => withSpoolLockSync(spoolPath, () => {
+        swapLockForDirectory();
+        return 42;
+      })).toThrow();
+      rmSync(lockPath, { recursive: true, force: true });
+
+      // Callback error takes precedence over the release failure.
+      const sentinel = new Error('callback sentinel');
+      let thrown: unknown = null;
+      try {
+        withSpoolLockSync(spoolPath, () => {
+          swapLockForDirectory();
+          throw sentinel;
+        });
+      } catch (error) {
+        thrown = error;
+      }
+      expect(thrown).toBe(sentinel);
+      rmSync(lockPath, { recursive: true, force: true });
+
+      // Missing or mismatched tokens are no-ops.
+      expect(() => spoolLockTestHooks.releaseLockFile(lockPath, 'anything\n')).not.toThrow();
+      writeFileSync(lockPath, 'someone-else\n', 'utf-8');
+      expect(() => spoolLockTestHooks.releaseLockFile(lockPath, 'our-token\n')).not.toThrow();
+      expect(readFileSync(lockPath, 'utf-8')).toBe('someone-else\n');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps the public lock path absent until the complete token is published', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'dejavu-publish-atomic-'));
+    const spoolPath = join(dir, 'spool.jsonl');
+    const lockPath = `${spoolPath}.lock`;
+    const barrierDir = join(dir, 'pre-link-barrier');
+    const children: ReturnType<typeof spawnLockScriptChild>[] = [];
+    try {
+      const child = spawnLockScriptChild(`
+import { withSpoolLockSync } from ${JSON.stringify(lockModuleUrl)};
+import { existsSync, writeFileSync } from 'node:fs';
+const spoolPath = process.argv[1];
+const workDir = process.argv[2];
+const wait = new Int32Array(new SharedArrayBuffer(4));
+withSpoolLockSync(spoolPath, () => {
+  writeFileSync(workDir + '/entered', 'inside');
+  while (!existsSync(workDir + '/release')) Atomics.wait(wait, 0, 0, 5);
+});
+`, [spoolPath, dir], { DEJAVU_SPOOL_LOCK_TEST_PRE_LINK_BARRIER_DIR: barrierDir });
+      children.push(child);
+      await waitForCondition(
+        () => existsSync(barrierDir) && readdirSync(barrierDir).some((n) => n.startsWith('ready-')),
+        'publisher to pause before linking the complete temp token',
+      );
+      // Publication is paused with the temp token complete but not linked:
+      // the public path must still be absent (never empty or partial).
+      expect(existsSync(lockPath)).toBe(false);
+      writeFileSync(join(barrierDir, 'go'), 'go');
+      await waitForCondition(() => existsSync(join(dir, 'entered')), 'publisher to enter after publication');
+      // The first visible token is complete.
+      expect(readFileSync(lockPath, 'utf-8')).toMatch(/^\d+\n[0-9a-f]{16}\n$/);
+      writeFileSync(join(dir, 'release'), 'release');
+      const result = await child.exit;
+      expect(result.code, child.stderr()).toBe(0);
+      expect(existsSync(lockPath)).toBe(false);
+    } finally {
+      try { mkdirSync(barrierDir, { recursive: true }); writeFileSync(join(barrierDir, 'go'), 'go'); } catch { /* ignore */ }
       try { writeFileSync(join(dir, 'release'), 'release'); } catch { /* ignore */ }
       for (const c of children) {
         c.child.kill();
@@ -748,6 +860,106 @@ withSpoolLockSync(spoolPath, () => {
       for (const name of ['release-a', 'release-b', 'release-wa', 'release-wb']) {
         try { writeFileSync(join(dir, name), 'release'); } catch { /* ignore */ }
       }
+      for (const c of children) {
+        c.child.kill();
+        await c.exit.catch(() => undefined);
+      }
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 60000);
+
+  const holdInsideScript = (insideName: string, releaseName: string) => `
+import { withSpoolLockSync } from ${JSON.stringify(lockModuleUrl)};
+import { existsSync, writeFileSync } from 'node:fs';
+const spoolPath = process.argv[1];
+const workDir = process.argv[2];
+const wait = new Int32Array(new SharedArrayBuffer(4));
+withSpoolLockSync(spoolPath, () => {
+  writeFileSync(workDir + '/${insideName}', 'inside');
+  while (!existsSync(workDir + '/${releaseName}')) Atomics.wait(wait, 0, 0, 5);
+});
+`;
+
+  it('reclaims an abandoned lock file naming a live (reused) PID', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'dejavu-windows-pid-reuse-'));
+    const spoolPath = join(dir, 'spool.jsonl');
+    const lockPath = `${spoolPath}.lock`;
+    const children: ReturnType<typeof spawnLockScriptChild>[] = [];
+    let sleeper: ReturnType<typeof spawnLockScriptChild> | null = null;
+    try {
+      writeFileSync(spoolPath, '', 'utf-8');
+      // The lock file names a live PID, but no process holds it open: the
+      // PID was reused after the real owner's exit. Election + the
+      // exclusive-handle probe must reclaim it instead of timing out.
+      sleeper = spawnLockScriptChild('setInterval(() => {}, 1000);', []);
+      children.push(sleeper);
+      const sleeperPid = sleeper.child.pid;
+      if (!sleeperPid) throw new Error('sleeper has no pid');
+      writeFileSync(lockPath, `${sleeperPid}\n`, 'utf-8');
+
+      const contender = spawnLockScriptChild(holdInsideScript('entered', 'release'), [spoolPath, dir]);
+      children.push(contender);
+      await waitForCondition(() => existsSync(join(dir, 'entered')), 'contender to reclaim reused-PID lock', 15000);
+      writeFileSync(join(dir, 'release'), 'release');
+      const result = await contender.exit;
+      expect(result.code, contender.stderr()).toBe(0);
+      expect(existsSync(lockPath)).toBe(false);
+      expect(listCandidateFiles(lockPath)).toEqual([]);
+    } finally {
+      try { writeFileSync(join(dir, 'release'), 'release'); } catch { /* ignore */ }
+      for (const c of children) {
+        c.child.kill();
+        await c.exit.catch(() => undefined);
+      }
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 60000);
+
+  it('leaves a lock with an active writer handle untouched', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'dejavu-windows-active-writer-'));
+    const spoolPath = join(dir, 'spool.jsonl');
+    const lockPath = `${spoolPath}.lock`;
+    const children: ReturnType<typeof spawnLockScriptChild>[] = [];
+    try {
+      writeFileSync(spoolPath, '', 'utf-8');
+      // Holder creates the lock file and keeps its handle open, exactly like
+      // an active Windows lock owner mid-callback.
+      const holder = spawnLockScriptChild(`
+import { closeSync, existsSync, fsyncSync, openSync, writeFileSync, writeSync } from 'node:fs';
+const lockPath = process.argv[1];
+const workDir = process.argv[2];
+const wait = new Int32Array(new SharedArrayBuffer(4));
+const fd = openSync(lockPath, 'wx', 0o600);
+writeSync(fd, process.pid + '\\n');
+fsyncSync(fd);
+writeFileSync(workDir + '/holding', 'held');
+while (!existsSync(workDir + '/release-holder')) Atomics.wait(wait, 0, 0, 5);
+closeSync(fd);
+`, [lockPath, dir]);
+      children.push(holder);
+      await waitForCondition(() => existsSync(join(dir, 'holding')), 'holder to open the lock file');
+      const heldContent = readFileSync(lockPath, 'utf-8');
+
+      const contender = spawnLockScriptChild(holdInsideScript('entered', 'release'), [spoolPath, dir]);
+      children.push(contender);
+      // The exclusive-handle probe must fail while the holder's handle is
+      // open, so the contender cannot enter or disturb the lock file.
+      await new Promise((resolve) => setTimeout(resolve, 1500));
+      expect(existsSync(join(dir, 'entered'))).toBe(false);
+      expect(readFileSync(lockPath, 'utf-8')).toBe(heldContent);
+
+      // Holder closes and removes... it only closes; the file remains with
+      // a now-dead PID, which the contender then reclaims normally.
+      writeFileSync(join(dir, 'release-holder'), 'release');
+      await holder.exit;
+      await waitForCondition(() => existsSync(join(dir, 'entered')), 'contender to enter after holder closes', 15000);
+      writeFileSync(join(dir, 'release'), 'release');
+      const result = await contender.exit;
+      expect(result.code, contender.stderr()).toBe(0);
+      expect(existsSync(lockPath)).toBe(false);
+    } finally {
+      try { writeFileSync(join(dir, 'release-holder'), 'release'); } catch { /* ignore */ }
+      try { writeFileSync(join(dir, 'release'), 'release'); } catch { /* ignore */ }
       for (const c of children) {
         c.child.kill();
         await c.exit.catch(() => undefined);

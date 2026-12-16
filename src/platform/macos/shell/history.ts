@@ -130,6 +130,14 @@ export function parseZshHistory(content: string, fallbackTimestamp: string): Par
   };
 
   for (const line of lines) {
+    // An active continuation owns the next physical line even when that
+    // line looks like an extended header (e.g. a quoted multiline argument
+    // containing a `: <epoch>:<elapsed>;…` line): join it into the current
+    // command instead of splitting the record with a false timestamp.
+    if (current && current.command.endsWith('\\')) {
+      current.command = current.command.slice(0, -1) + '\n' + line;
+      continue;
+    }
     const header = ZSH_EXTENDED_HEADER.exec(line);
     if (header) {
       flush();
@@ -141,13 +149,14 @@ export function parseZshHistory(content: string, fallbackTimestamp: string): Par
       };
       continue;
     }
-    if (current && current.command.endsWith('\\')) {
-      current.command = current.command.slice(0, -1) + '\n' + line;
-      continue;
-    }
-    // No continuation marker: this is a separate (plain) record.
+    // No continuation marker: this is a separate (plain) record. Zsh escapes
+    // a leading colon in plain records as `\:` (so the line is not mistaken
+    // for an extended header); decode exactly that leading escape when
+    // starting a plain record. Extended payloads and continuation text are
+    // left unchanged.
     flush();
-    current = { command: line, executedAt: fallbackTimestamp, timestampKind: 'inferred' };
+    const command = line.startsWith('\\:') ? `:${line.slice(2)}` : line;
+    current = { command, executedAt: fallbackTimestamp, timestampKind: 'inferred' };
   }
   flush();
   return entries;
@@ -180,12 +189,21 @@ export function parseBashHistory(content: string, fallbackTimestamp: string): Pa
       pushEntry(entries, pending, fallbackTimestamp, 'inferred');
       pending = null;
     };
+    const trailingBackslashes = (value: string): number => {
+      let count = 0;
+      while (value.endsWith('\\'.repeat(count + 1))) count++;
+      return count;
+    };
     for (const line of lines) {
       if (line.trim() === '') {
         flush();
         continue;
       }
-      if (pending !== null && pending.endsWith('\\')) {
+      // Bash history stores command text verbatim: only an odd number of
+      // trailing backslashes is a line continuation (the final backslash
+      // escapes the newline). An even count — e.g. a literal `\\` at the
+      // end of `echo a\\` — ends the record and is preserved intact.
+      if (pending !== null && trailingBackslashes(pending) % 2 === 1) {
         pending = pending.slice(0, -1) + '\n' + line;
         continue;
       }
@@ -217,8 +235,16 @@ export function parseBashHistory(content: string, fallbackTimestamp: string): Pa
       continue;
     }
     if (line.trim() === '') {
-      // A blank line ends the record; a timestamp never leaks across it.
-      flush();
+      // Once a timestamped record's content has started, blank physical
+      // lines are part of the command (e.g. inside a quoted argument under
+      // lithist) and must be preserved until the next timestamp. A blank
+      // line before any content still ends/flushes the pending state so a
+      // timestamp never leaks across it into an unrelated record.
+      if (commandLines.length > 0) {
+        commandLines.push(line);
+      } else {
+        flush();
+      }
       continue;
     }
     if (!pendingTime) {

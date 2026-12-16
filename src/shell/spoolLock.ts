@@ -12,6 +12,7 @@ import {
   renameSync,
   statSync,
   unlinkSync,
+  utimesSync,
   writeSync,
 } from 'fs';
 import { join } from 'path';
@@ -25,12 +26,23 @@ function errorCode(error: unknown): string | undefined {
   return error instanceof Error && 'code' in error ? String(error.code) : undefined;
 }
 
+/**
+ * Delete an abandoned Windows lock file only if no process holds it open.
+ * The probe opens with FileShare.None: it succeeds only when no handle is
+ * open (an abandoned file, including one naming a since-reused live PID),
+ * and fails on any active writer. The probe is disposed before Delete so
+ * the delete itself is not blocked by our own handle; the caller holds
+ * recovery election across this sequence, and no other contender can
+ * create the lock file while the stale file still exists.
+ */
 function recoverAbandonedLockWindows(lockPath: string): boolean {
   const result = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', `
 $ErrorActionPreference = 'Stop'
 $stream = $null
 try {
-  $stream = [System.IO.FileStream]::new($env:DEJAVU_SPOOL_LOCK, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Delete)
+  $stream = [System.IO.FileStream]::new($env:DEJAVU_SPOOL_LOCK, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::None)
+  $stream.Dispose()
+  $stream = $null
   [System.IO.File]::Delete($env:DEJAVU_SPOOL_LOCK)
   exit 0
 } catch {
@@ -66,16 +78,20 @@ function writeAllSync(fd: number, value: string): void {
 }
 
 /**
- * Whether a Windows lock file may be abandoned: its recorded owner PID is
- * gone, or the file is malformed and older than the grace period (a holder
- * that crashed between create and PID write). A malformed but young file is
- * never reclaimable, so a live holder mid-write cannot be preempted.
+ * Whether the elected Windows contender should run the handle-based
+ * abandonment check on this lock file. A recorded PID alone cannot decide:
+ * it may be dead (abandoned), alive and holding the lock (active), or alive
+ * because the PID was reused by an unrelated process while the file sits
+ * abandoned. The exclusive-open probe in recoverAbandonedLockWindows makes
+ * that distinction. Malformed files are only candidates after the grace
+ * period, so a live holder that crashed between create and PID write is
+ * abandoned while a holder still writing is never preempted.
  */
-function windowsLockIsReclaimable(lockPath: string): boolean {
+function windowsLockMayBeAbandoned(lockPath: string): boolean {
   try {
     const firstLine = readFileSync(lockPath, 'utf-8').split('\n', 1)[0]?.trim() ?? '';
     const pid = /^\d+$/.test(firstLine) ? Number(firstLine) : NaN;
-    if (Number.isInteger(pid) && pid > 0) return !pidIsAlive(pid);
+    if (Number.isInteger(pid) && pid > 0) return true;
     return Date.now() - statSync(lockPath).mtimeMs > MALFORMED_LOCK_GRACE_MS;
   } catch {
     return false;
@@ -108,14 +124,14 @@ function acquireSpoolLockWindows(lockPath: string): number {
         // may delete the stale file, and only while it is still reclaimable.
         // Deleting on a timer or on a stale PID read alone could remove a live
         // successor's lock file.
-        if (existsSync(lockPath) && windowsLockIsReclaimable(lockPath) && Date.now() >= nextRecoveryAttempt) {
+        if (existsSync(lockPath) && windowsLockMayBeAbandoned(lockPath) && Date.now() >= nextRecoveryAttempt) {
           nextRecoveryAttempt = Date.now() + 1000;
           recovery ??= publishRecoveryCandidate(lockPath);
           if (!recovery.barrierDone) {
             testBarrierAfterPublish(recovery);
             recovery.barrierDone = true;
           }
-          if (isRecoveryWinner(recovery) && windowsLockIsReclaimable(lockPath)) {
+          if (isRecoveryWinner(recovery) && windowsLockMayBeAbandoned(lockPath)) {
             // Hold the election across the delete: releasing first would let
             // a successor win election and create a live lock that this
             // process's delayed delete could then remove. The session is
@@ -173,6 +189,10 @@ function createTokenFile(lockPath: string, token: string): string {
  */
 function createLockAtomically(lockPath: string, token: string): boolean {
   const tempPath = createTokenFile(lockPath, token);
+  // Test-only hook: pause with the temp token complete but not yet linked,
+  // so tests can assert the public lock path is absent until publication.
+  const preLinkBarrierDir = process.env[TEST_PRE_LINK_BARRIER_ENV];
+  if (preLinkBarrierDir) signalTestBarrier(preLinkBarrierDir);
   try {
     linkSync(tempPath, lockPath);
     return true;
@@ -231,13 +251,36 @@ function isPosixLockStale(snapshot: LockSnapshot | null, malformedGraceMs: numbe
   return Date.now() - snapshot.mtimeMs > malformedGraceMs;
 }
 
-/** Remove a lock only when it still contains exactly our ownership token. */
+/**
+ * Remove a lock only when it still contains exactly our ownership token.
+ * A missing file or a different token is a no-op (already released, or a
+ * successor owns it). Other failures are retried briefly while the token
+ * still matches, then thrown: silently leaking our token would leave a
+ * live-PID lock file that blocks every later acquisition until timeout,
+ * and reporting success would hide that. Read errors other than ENOENT
+ * are thrown without deleting, since ownership cannot be verified.
+ */
 function releaseLockFile(lockPath: string, token: string): void {
-  try {
-    if (readFileSync(lockPath, 'utf-8') === token) unlinkSync(lockPath);
-  } catch {
-    // Already removed, replaced, or unreadable: never delete another owner's lock.
+  let lastError: unknown = null;
+  for (let attempt = 0; attempt < 5; attempt++) {
+    let content: string;
+    try {
+      content = readFileSync(lockPath, 'utf-8');
+    } catch (error) {
+      if (errorCode(error) === 'ENOENT') return;
+      throw error;
+    }
+    if (content !== token) return;
+    try {
+      unlinkSync(lockPath);
+      return;
+    } catch (error) {
+      if (errorCode(error) === 'ENOENT') return;
+      lastError = error;
+      Atomics.wait(lockWait, 0, 0, 10);
+    }
   }
+  throw lastError instanceof Error ? lastError : new Error(`Unable to release spool lock ${lockPath}.`);
 }
 
 /**
@@ -258,9 +301,11 @@ function releaseLockFile(lockPath: string, token: string): void {
  * Election protocol instead (no contender ever touches another contender's
  * file):
  * - Each contender publishes exactly one uniquely named candidate file in
- *   `${lock}.recover.d/` using open('wx') (which always succeeds on a unique
- *   name; nobody can overwrite anybody else's candidate), writes
- *   `pid\nstartMs\nrandom\n`, fsyncs, closes.
+ *   `${lock}.recover.d/`: the complete `pid\nstartMs\nrandom\n` record is
+ *   written and fsynced in a private temp file, renamed onto the unique
+ *   candidate name, and stamped with utimes at visibility time — so nobody
+ *   can observe or remove a partial candidate, and the ordering mtime is
+ *   valid when the candidate becomes visible.
  * - The recovery winner is the unique minimum by candidate mtime among
  *   candidates whose PID is alive. mtime is kernel-assigned at
  *   write/close time, so a candidate that completed publication earlier can
@@ -304,6 +349,7 @@ const RECOVERY_DIR_SUFFIX = '.recover.d';
 const CANDIDATE_PREFIX = 'c-';
 const TEST_BARRIER_ENV = 'DEJAVU_SPOOL_LOCK_TEST_BARRIER_DIR';
 const TEST_PRE_PUBLISH_BARRIER_ENV = 'DEJAVU_SPOOL_LOCK_TEST_PRE_PUBLISH_BARRIER_DIR';
+const TEST_PRE_LINK_BARRIER_ENV = 'DEJAVU_SPOOL_LOCK_TEST_PRE_LINK_BARRIER_DIR';
 
 interface RecoveryCandidate {
   path: string;
@@ -375,16 +421,37 @@ function publishRecoveryCandidate(lockPath: string): RecoverySession {
   const random = randomBytes(8).toString('hex');
   const token = `${process.pid}\n${Date.now()}\n${random}\n`;
   const path = join(dir, `${CANDIDATE_PREFIX}${process.pid}-${random}`);
-  const fd = openSync(path, 'wx', 0o600);
+  // Publish atomically: write the complete record to a private temp file,
+  // fsync, then rename onto the unique candidate name. Election readers
+  // therefore only ever observe complete candidates (or blockers for
+  // foreign partial files), and a stalled publisher's temp file (prefix
+  // 't-', ignored by election) can neither be observed partially nor be
+  // cleaned up from under it. The ordering mtime is stamped with utimes
+  // after the rename, so it is valid at the moment the candidate becomes
+  // visible; readers racing the utimes see the earlier temp mtime, which
+  // only makes this candidate sort earlier and block others conservatively.
+  const tempPath = join(dir, `t-${process.pid}-${random}.tmp`);
+  let fd: number | null = null;
   try {
+    fd = openSync(tempPath, 'wx', 0o600);
     writeAllSync(fd, token);
     fsyncSync(fd);
+    closeSync(fd);
+    fd = null;
+    renameSync(tempPath, path);
+    // Numeric seconds retain sub-millisecond precision through utimes
+    // (Date truncates to whole milliseconds), so distinct publications do not
+    // collapse into false exact-mtime ties that fail closed forever.
+    const publishedAt = (performance.timeOrigin + performance.now()) / 1000;
+    utimesSync(path, publishedAt, publishedAt);
   } catch (error) {
-    try { closeSync(fd); } catch { /* ignore */ }
+    if (fd !== null) {
+      try { closeSync(fd); } catch { /* ignore */ }
+    }
+    try { unlinkSync(tempPath); } catch { /* ignore */ }
     try { unlinkSync(path); } catch { /* ignore */ }
     throw error;
   }
-  closeSync(fd);
   return { dir, path, token, barrierDone: false };
 }
 
@@ -411,14 +478,19 @@ function evaluateRecoveryCandidates(dir: string): RecoveryElection {
     let content: string;
     try {
       content = readFileSync(path, 'utf-8');
-    } catch {
-      continue; // Raced with the owner's release.
+    } catch (error) {
+      // Only ENOENT means the owner released the candidate. Any other error
+      // leaves this contender's liveness inconclusive: block the election
+      // rather than omitting a possibly-live candidate and electing another.
+      if (errorCode(error) !== 'ENOENT') blocked = true;
+      continue;
     }
     let stat;
     try {
       stat = statSync(path);
-    } catch {
-      continue; // Raced with the owner's release.
+    } catch (error) {
+      if (errorCode(error) !== 'ENOENT') blocked = true;
+      continue;
     }
     if (!stat.isFile()) continue;
     const parsed = parseRecoveryCandidate(content);
@@ -577,9 +649,22 @@ export function withSpoolLockSync<T>(spoolPath: string, operation: () => T): T {
     }
   }
   const token = acquireSpoolLockPosix(lockPath);
+  // Preserve a callback error over a release failure, but never report
+  // success when the callback succeeded and lock release failed.
+  let result!: T;
+  let callbackError: unknown;
+  let hasCallbackError = false;
   try {
-    return operation();
-  } finally {
-    releaseLockFile(lockPath, token);
+    result = operation();
+  } catch (error) {
+    callbackError = error;
+    hasCallbackError = true;
   }
+  try {
+    releaseLockFile(lockPath, token);
+  } catch (releaseError) {
+    if (!hasCallbackError) throw releaseError;
+  }
+  if (hasCallbackError) throw callbackError;
+  return result;
 }

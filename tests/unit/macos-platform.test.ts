@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { spawnSync } from 'child_process';
+import { spawn, spawnSync } from 'child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
@@ -23,11 +23,12 @@ import { createHarness } from '../support/context.js';
 import { runInit } from '../../src/cli/commands/init.js';
 import { openDatabase } from '../../src/core/db/database.js';
 import { getShellPaths } from '../../src/shell/powershell.js';
-import { emptySnapshot, loadSnapshot } from '../../src/tui/data/queries.js';
+import { emptySnapshot, loadSnapshot, refreshDiagnosticsProbe } from '../../src/tui/data/queries.js';
 import { computeLayout } from '../../src/tui/lib/layout.js';
 import { Diagnostics } from '../../src/tui/views/Diagnostics.js';
-import { buildProgram } from '../../src/cli/program.js';
+import { buildProgram, runCli } from '../../src/cli/program.js';
 import { JsonlEventIngestion } from '../../src/sources/ingestion.js';
+import { defaultConfig, saveConfig } from '../../src/core/config/config.js';
 
 describe('macOS path strategy', () => {
   const originalAppData = process.env.APPDATA;
@@ -220,12 +221,13 @@ describe.runIf(process.platform === 'darwin')('macOS platform adapter, environme
     }
   });
 
-  it('loads platform diagnostics into TUI snapshots and renders them without overflow', () => {
+  it('loads platform diagnostics into TUI snapshots and renders them without overflow', async () => {
     const data = emptySnapshot();
     expect(data.diagnostics.platformFamily).toBe('macos');
     expect(data.diagnostics.shellLabel).toBe('Zsh / Bash / Fish');
     expect(data.diagnostics.permissions.requiresRoot).toBe(false);
     expect(data.diagnostics.permissions.requiresFullDiskAccess).toBe(false);
+    await refreshDiagnosticsProbe();
     const loaded = loadSnapshot();
     expect(loaded.diagnostics.os).toBe('macOS');
     expect(loaded.diagnostics.architecture).toBe(process.arch);
@@ -255,11 +257,92 @@ describe.runIf(process.platform === 'darwin')('macOS platform adapter, environme
     expect(rows.length).toBeLessThanOrEqual(layout.contentHeight);
   });
 
+  it('fits all four interpretation messages and adapts to short terminals', () => {
+    const data = emptySnapshot();
+    data.counts.prs = 2;
+    data.counts.commits = 0;
+    data.counts.fixtureProjects = 1;
+    const layout = computeLayout(120, 34);
+    const rendered = renderToString(React.createElement(Diagnostics, { data, layout }), { columns: 120 });
+    expect(rendered).toContain('Generated test repositories are detected in storage');
+    expect(rendered).toContain('Local commit index is empty while GitHub PR data exists');
+    expect(rendered).toContain('DEJAVU diagnostic commands are tagged');
+    expect(rendered).toContain('To remove stale fixtures');
+    expect(rendered.split('\n').length).toBeLessThanOrEqual(layout.contentHeight);
+
+    for (const [columns, rows] of [[80, 20], [60, 10], [120, 24]] as const) {
+      const shortLayout = computeLayout(columns, rows);
+      const out = renderToString(React.createElement(Diagnostics, { data, layout: shortLayout }), { columns });
+      expect(out.split('\n').length).toBeLessThanOrEqual(shortLayout.contentHeight);
+    }
+  });
+
   it('registers background subcommands and reports unsupported no-op status', () => {
     const program = buildProgram();
     const background = program.commands.find((command) => command.name() === 'background');
     expect(background).toBeDefined();
     expect(background!.commands.map((command) => command.name())).toEqual(['enable', 'disable', 'status']);
+  });
+});
+
+describe.runIf(process.platform === 'darwin')('macOS scheduled synchronization authority', () => {
+  let root: string;
+  let originalAppData: string | undefined;
+  let originalPath: string | undefined;
+  let originalExitCode: NodeJS.Process['exitCode'];
+  let output: string[];
+  let logSpy: ReturnType<typeof vi.spyOn>;
+
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), 'dejavu-scheduled-sync-'));
+    originalAppData = process.env.APPDATA;
+    originalPath = process.env.PATH;
+    originalExitCode = process.exitCode;
+    process.env.APPDATA = root;
+    // Keep environment detection deterministic: no gh/git execution is
+    // needed to observe the scheduled gate's decision.
+    process.env.PATH = join(root, 'empty-bin');
+    process.exitCode = undefined;
+    output = [];
+    logSpy = vi.spyOn(console, 'log').mockImplementation((...args) => {
+      output.push(args.map(String).join(' '));
+    });
+  });
+
+  afterEach(() => {
+    logSpy.mockRestore();
+    if (originalAppData === undefined) delete process.env.APPDATA;
+    else process.env.APPDATA = originalAppData;
+    if (originalPath === undefined) delete process.env.PATH;
+    else process.env.PATH = originalPath;
+    process.exitCode = originalExitCode;
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  it('keeps --scheduled hidden from help', () => {
+    const program = buildProgram();
+    const sync = program.commands.find((command) => command.name() === 'sync');
+    expect(sync?.helpInformation()).not.toContain('--scheduled');
+  });
+
+  it('skips GitHub only for scheduled runs when github.autoSync=false', async () => {
+    const config = structuredClone(defaultConfig);
+    config.github.autoSync = false;
+    saveConfig(config);
+
+    await runCli(['sync', '--all', '--scheduled']);
+    expect(output.join('\n')).toContain('GitHub synchronization skipped by scheduled-run control');
+    expect(output.join('\n')).not.toContain('[3] Synchronizing GitHub');
+
+    output.length = 0;
+    await runCli(['sync', '--github']);
+    expect(output.join('\n')).toContain('[3] Synchronizing GitHub PRs, reviews, and checks');
+  });
+
+  it('runs GitHub discovery for scheduled runs when autoSync remains enabled', async () => {
+    await runCli(['sync', '--all', '--scheduled']);
+    expect(output.join('\n')).not.toContain('GitHub synchronization skipped by scheduled-run control');
+    expect(output.join('\n')).toContain('[3] Synchronizing GitHub PRs, reviews, and checks');
   });
 });
 
@@ -330,6 +413,8 @@ describe('macOS LaunchAgent plist (pure)', () => {
     expect(plist).toContain(join(root, 'cli.js'));
     expect(plist).toContain('<integer>1800</integer>');
     expect(plist).toContain('sync');
+    expect(plist).toContain('<string>--all</string>');
+    expect(plist).toContain('<string>--scheduled</string>');
     expect(plist).toContain('<key>EnvironmentVariables</key>');
     expect(plist).toContain('<key>PATH</key>');
     expect(plist).toContain('<string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/tools&amp;more</string>');
@@ -395,6 +480,59 @@ describe('macOS LaunchAgent plist (pure)', () => {
     expect(printCalls).toBeGreaterThan(0);
   });
 
+  it('fails disable without removing the plist when launchd state is indeterminate', () => {
+    const plistPath = join(process.env.HOME!, 'Library', 'LaunchAgents', `${LAUNCH_AGENT_LABEL}.plist`);
+    mkdirSync(join(process.env.HOME!, 'Library', 'LaunchAgents'), { recursive: true });
+    writeFileSync(plistPath, '<plist/>', 'utf-8');
+    const deps: LaunchAgentDeps = {
+      env: process.env,
+      uid: 501,
+      cliPath: join(root, 'cli.js'),
+      logPath: join(root, 'logs', 'dejavu.jsonl'),
+      runLaunchctl: (args) => {
+        // bootout fails and print fails without a recognisable not-found
+        // response: unload state is unknown, not absent.
+        if (args[0] === 'bootout') return { ok: false, output: 'launchctl unavailable' };
+        if (args[0] === 'print') return { ok: false, output: 'connection to launchd failed' };
+        return { ok: false, output: 'unknown' };
+      },
+    };
+    const disabled = disableLaunchAgent(deps);
+    expect(disabled.ok).toBe(false);
+    expect(disabled.message).toContain('Could not verify');
+    expect(existsSync(plistPath)).toBe(true);
+    expect(disabled.status.loadState).toBe('unknown');
+    const status = getLaunchAgentStatus(deps);
+    expect(status.loadState).toBe('unknown');
+    expect(status.detail).toContain('could not be determined');
+  });
+
+  it('does not certify enable when the plist changed during bootstrap', () => {
+    const plistPath = join(process.env.HOME!, 'Library', 'LaunchAgents', `${LAUNCH_AGENT_LABEL}.plist`);
+    let loaded = false;
+    const deps: LaunchAgentDeps = {
+      env: process.env,
+      uid: 501,
+      cliPath: join(root, 'cli.js'),
+      logPath: join(root, 'logs', 'dejavu.jsonl'),
+      runLaunchctl: (args) => {
+        if (args[0] === 'bootstrap') {
+          // Simulate a concurrent enable for another APPDATA replacing the
+          // shared plist between our write and bootstrap.
+          writeFileSync(plistPath, '<plist>other-config</plist>', 'utf-8');
+          loaded = true;
+          return { ok: true, output: '' };
+        }
+        if (args[0] === 'bootout') { loaded = false; return { ok: true, output: '' }; }
+        if (args[0] === 'print') return { ok: loaded, output: loaded ? 'loaded' : 'Could not find service' };
+        return { ok: false, output: 'unknown' };
+      },
+    };
+    const enabled = enableLaunchAgent({ intervalMinutes: 45 }, deps);
+    expect(enabled.ok).toBe(false);
+    expect(enabled.message).toContain('changed during enable');
+  });
+
   it('reports a launchd-loaded job even when its plist is absent', () => {
     const deps: LaunchAgentDeps = {
       env: process.env,
@@ -428,6 +566,90 @@ describe('macOS LaunchAgent plist (pure)', () => {
     expect(plist).toContain('<string>/a&amp;b/&lt;appdata&gt;</string>');
     expect(plist).not.toContain('not-included');
   });
+
+  it('serializes concurrent enable operations across shared plist consumers', async () => {
+    const logFile = join(root, 'launchctl.log');
+    const releaseFile = join(root, 'release-one');
+    const backgroundModule = join(process.cwd(), 'src', 'platform', 'macos', 'system', 'background.ts');
+    const script = join(root, 'enable-child.ts');
+    writeFileSync(script, [
+      `import { appendFileSync, existsSync, writeFileSync } from 'node:fs';`,
+      `import { enableLaunchAgent } from ${JSON.stringify(backgroundModule)};`,
+      `const [name, mode, logPath, releasePath, startedPath, outPath] = process.argv.slice(2);`,
+      `writeFileSync(startedPath, 'started');`,
+      `const wait = new Int32Array(new SharedArrayBuffer(4));`,
+      `const deps = {`,
+      `  env: process.env,`,
+      `  uid: 501,`,
+      `  cliPath: '/tmp/dejavu-cli.js',`,
+      `  logPath: '/tmp/dejavu-log.jsonl',`,
+      `  runLaunchctl: (args: string[]) => {`,
+      `    appendFileSync(logPath, name + ':' + args[0] + '\\n');`,
+      `    if (args[0] === 'bootstrap') {`,
+      `      if (mode === 'one') {`,
+      `        while (!existsSync(releasePath)) Atomics.wait(wait, 0, 0, 5);`,
+      `      }`,
+      `      return { ok: true, output: '' };`,
+      `    }`,
+      `    if (args[0] === 'bootout') return { ok: true, output: '' };`,
+      `    if (args[0] === 'print') return { ok: true, output: 'loaded' };`,
+      `    return { ok: false, output: 'unknown' };`,
+      `  },`,
+      `};`,
+      `const result = enableLaunchAgent({ intervalMinutes: mode === 'one' ? 10 : 20 }, deps);`,
+      `writeFileSync(outPath, JSON.stringify(result));`,
+      `process.exit(result.ok ? 0 : 1);`,
+    ].join('\n'), 'utf-8');
+
+    const spawnEnable = (name: string) => {
+      const started = join(root, `started-${name}`);
+      const out = join(root, `out-${name}.json`);
+      const child = spawn(join(process.cwd(), 'node_modules', '.bin', 'vite-node'), [
+        script, name, name, logFile, releaseFile, started, out,
+      ], { env: process.env, stdio: 'ignore' });
+      const exit = new Promise<number | null>((resolve, reject) => {
+        child.on('error', reject);
+        child.on('close', resolve);
+      });
+      return { child, exit, started, out };
+    };
+
+    const one = spawnEnable('one');
+    let two: ReturnType<typeof spawnEnable> | null = null;
+    try {
+      const deadline = Date.now() + 10000;
+      while (!(existsSync(logFile) && readFileSync(logFile, 'utf-8').includes('one:bootstrap\n'))) {
+        if (Date.now() >= deadline) throw new Error('first enable did not enter bootstrap');
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+      two = spawnEnable('two');
+      const startedDeadline = Date.now() + 10000;
+      while (!existsSync(two.started)) {
+        if (Date.now() >= startedDeadline) throw new Error('second enable child never started');
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      // The second operation must be waiting on the shared lock: it has not
+      // called launchctl or overwritten the plist while the first holds it.
+      expect(readFileSync(logFile, 'utf-8')).not.toContain('two:');
+      const plistPath = join(process.env.HOME!, 'Library', 'LaunchAgents', `${LAUNCH_AGENT_LABEL}.plist`);
+      expect(readFileSync(plistPath, 'utf-8')).toContain('<integer>600</integer>');
+
+      writeFileSync(releaseFile, 'release');
+      expect(await one.exit).toBe(0);
+      expect(await two.exit).toBe(0);
+      const log = readFileSync(logFile, 'utf-8');
+      expect(log.indexOf('one:bootstrap')).toBeLessThan(log.indexOf('two:bootstrap'));
+      expect(JSON.parse(readFileSync(one.out, 'utf-8'))).toMatchObject({ ok: true });
+      expect(JSON.parse(readFileSync(two.out, 'utf-8'))).toMatchObject({ ok: true });
+      expect(readFileSync(plistPath, 'utf-8')).toContain('<integer>1200</integer>');
+    } finally {
+      try { writeFileSync(releaseFile, 'release'); } catch { /* ignore */ }
+      try { one.child.kill(); } catch { /* ignore */ }
+      try { two?.child.kill(); } catch { /* ignore */ }
+      await Promise.allSettled([one.exit, two?.exit]);
+    }
+  }, 20000);
 });
 
 describe.runIf(process.platform === 'darwin')('macOS spool lock recovery (POSIX)', () => {

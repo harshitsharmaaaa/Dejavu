@@ -228,14 +228,16 @@ describe.runIf(process.platform === 'darwin')('macOS shell hooks and integration
     config.exclusions.push('secret-dir');
     config.optedOutProjects.push(join(home, 'opted-out'));
     saveConfig(config);
+    // Dropped records (exclusion/opt-out) report non-zero so shell hooks do
+    // not set their pending-pairing flag for a command that was not recorded.
     expect(runHelper('command', {
       DEJAVU_SESSION: 's1', DEJAVU_SHELL: 'zsh', DEJAVU_CWD: join(home, 'project', 'secret-dir'),
       DEJAVU_COMMAND: 'echo should-not-be-recorded',
-    }).status).toBe(0);
+    }).status).not.toBe(0);
     expect(runHelper('command', {
       DEJAVU_SESSION: 's1', DEJAVU_SHELL: 'zsh', DEJAVU_CWD: join(home, 'opted-out', 'nested'),
       DEJAVU_COMMAND: 'echo opted-out-command',
-    }).status).toBe(0);
+    }).status).not.toBe(0);
     expect(runHelper('prompt_at', {
       DEJAVU_SESSION: 's1', DEJAVU_SHELL: 'zsh', DEJAVU_CWD: join(home, 'project'), DEJAVU_EXIT: '7',
     }).status).toBe(0);
@@ -272,6 +274,148 @@ describe.runIf(process.platform === 'darwin')('macOS shell hooks and integration
       DEJAVU_SESSION: 'resumed', DEJAVU_SHELL: 'zsh', DEJAVU_CWD: home, DEJAVU_COMMAND: 'echo resumed',
     });
     expect(readFileSync(paths.logPath, 'utf-8')).toContain('echo resumed');
+  });
+
+  it('reports and refuses controls when APPDATA no longer matches the installed hooks', () => {
+    enableMacShellHooks({ shells: ['zsh'], home, env: process.env });
+    const installed = getMacShellPaths();
+    const otherAppData = join(root, 'other-appdata');
+    mkdirSync(otherAppData, { recursive: true });
+    process.env.APPDATA = otherAppData;
+
+    const status = getMacShellStatus();
+    expect(status.isEnabled).toBe(true);
+    expect(status.modulePath).toBe(installed.hooksDir);
+    expect(status.logPath).toBe(installed.logPath);
+    expect(status.controlWarning).toContain('not the current');
+
+    expect(() => pauseMacShellTracking()).toThrow(/not the current data directory/);
+    expect(() => resumeMacShellTracking()).toThrow(/not the current data directory/);
+    expect(() => disableMacShellHooks()).toThrow(/not the current data directory/);
+    expect(() => enableMacShellHooks({ shells: ['zsh'], home, env: process.env }))
+      .toThrow(/source hooks installed under/);
+
+    // Refusals made no changes to either store.
+    const otherPaths = getMacShellPaths();
+    expect(existsSync(otherPaths.pausePath)).toBe(false);
+    expect(readFileSync(join(home, '.zshrc'), 'utf-8')).toContain('# >>> DEJAVU:START >>>');
+
+    process.env.APPDATA = appData;
+    expect(disableMacShellHooks()).toEqual([join(home, '.zshrc')]);
+  });
+
+  it('refuses controls and enable when markers do not source this installation helper', () => {
+    const foreignHooks = join(root, 'foreign-hooks');
+    mkdirSync(foreignHooks, { recursive: true });
+    const foreignScript = join(foreignHooks, 'dejavu.zsh');
+    writeFileSync(foreignScript, '# foreign\n', 'utf-8');
+    const zshrc = join(home, '.zshrc');
+    writeFileSync(zshrc, [
+      '# >>> DEJAVU:START >>>',
+      `if [ -r '${foreignScript}' ]; then . '${foreignScript}'; fi`,
+      '# >>> DEJAVU:END <<<',
+      '',
+    ].join('\n'), 'utf-8');
+
+    const status = getMacShellStatus();
+    expect(status.controlWarning).toBeDefined();
+    expect(status.modulePath).toBe(foreignHooks);
+    expect(() => enableMacShellHooks({ shells: ['zsh'], home, env: process.env }))
+      .toThrow(/source hooks installed under/);
+    expect(() => pauseMacShellTracking()).toThrow(/not the current data directory/);
+    expect(() => disableMacShellHooks()).toThrow(/not the current data directory/);
+    expect(readFileSync(zshrc, 'utf-8')).toContain(foreignScript);
+  });
+
+  it('pause joins the spool lock completion boundary', async () => {
+    enableMacShellHooks({ shells: ['zsh'], home, env: process.env });
+    const paths = getMacShellPaths();
+    const entered = join(root, 'pause-lock-entered');
+    const release = join(root, 'pause-lock-release');
+    const lock = holdSpoolLock(paths.logPath, entered, release);
+    try {
+      await waitForFile(entered, 5000, () => 'lock holder never started');
+      const started = join(root, 'pause-started');
+      const scriptPath = join(root, 'pause-child.ts');
+      const hooksModule = join(process.cwd(), 'src', 'platform', 'macos', 'shell', 'hooks.ts');
+      writeFileSync(scriptPath, [
+        `import { writeFileSync } from 'node:fs';`,
+        `import { pauseMacShellTracking } from ${JSON.stringify(hooksModule)};`,
+        `writeFileSync(${JSON.stringify(started)}, 'started');`,
+        `pauseMacShellTracking();`,
+      ].join('\n'), 'utf-8');
+      const child = spawn(join(process.cwd(), 'node_modules', '.bin', 'vite-node'), [scriptPath], {
+        env: process.env,
+        stdio: 'ignore',
+      });
+      const exit = new Promise<number | null>((resolve, reject) => {
+        child.on('error', reject);
+        child.on('close', resolve);
+      });
+      try {
+        await waitForFile(started, 10000, () => 'pause child never started');
+        await new Promise((resolve) => setTimeout(resolve, 150));
+        expect(existsSync(paths.pausePath)).toBe(false);
+        expect(child.exitCode).toBeNull();
+        writeFileSync(release, 'release');
+        expect(await exit).toBe(0);
+        expect(existsSync(paths.pausePath)).toBe(true);
+      } finally {
+        try { writeFileSync(release, 'release'); } catch { /* ignore */ }
+        try { child.kill(); } catch { /* ignore */ }
+      }
+    } finally {
+      try { writeFileSync(release, 'release'); } catch { /* ignore */ }
+      await lock.exit.catch(() => undefined);
+      expect(lock.stderr()).toBe('');
+    }
+  });
+
+  it('disable joins the spool lock completion boundary', async () => {
+    enableMacShellHooks({ shells: ['zsh'], home, env: process.env });
+    const paths = getMacShellPaths();
+    const zshrc = join(home, '.zshrc');
+    const entered = join(root, 'disable-lock-entered');
+    const release = join(root, 'disable-lock-release');
+    const lock = holdSpoolLock(paths.logPath, entered, release);
+    try {
+      await waitForFile(entered, 5000, () => 'lock holder never started');
+      const started = join(root, 'disable-started');
+      const scriptPath = join(root, 'disable-child.ts');
+      const hooksModule = join(process.cwd(), 'src', 'platform', 'macos', 'shell', 'hooks.ts');
+      writeFileSync(scriptPath, [
+        `import { writeFileSync } from 'node:fs';`,
+        `import { disableMacShellHooks } from ${JSON.stringify(hooksModule)};`,
+        `writeFileSync(${JSON.stringify(started)}, 'started');`,
+        `disableMacShellHooks();`,
+      ].join('\n'), 'utf-8');
+      const child = spawn(join(process.cwd(), 'node_modules', '.bin', 'vite-node'), [scriptPath], {
+        env: process.env,
+        stdio: 'ignore',
+      });
+      const exit = new Promise<number | null>((resolve, reject) => {
+        child.on('error', reject);
+        child.on('close', resolve);
+      });
+      try {
+        await waitForFile(started, 10000, () => 'disable child never started');
+        await new Promise((resolve) => setTimeout(resolve, 150));
+        expect(readFileSync(zshrc, 'utf-8')).toContain('# >>> DEJAVU:START >>>');
+        expect(loadConfig().tracking.enabled).toBe(true);
+        expect(child.exitCode).toBeNull();
+        writeFileSync(release, 'release');
+        expect(await exit).toBe(0);
+        expect(readFileSync(zshrc, 'utf-8')).not.toContain('DEJAVU');
+        expect(loadConfig().tracking.enabled).toBe(false);
+      } finally {
+        try { writeFileSync(release, 'release'); } catch { /* ignore */ }
+        try { child.kill(); } catch { /* ignore */ }
+      }
+    } finally {
+      try { writeFileSync(release, 'release'); } catch { /* ignore */ }
+      await lock.exit.catch(() => undefined);
+      expect(lock.stderr()).toBe('');
+    }
   });
 
   it('stops already-loaded hooks when tracking is disabled or config state is missing', () => {
@@ -636,6 +780,74 @@ describe.runIf(process.platform === 'darwin')('macOS shell hooks and integration
       await Promise.allSettled(exits);
     }
   }, 30000);
+
+  it('reports dropped records to hooks with a non-zero helper exit status', () => {
+    enableMacShellHooks({ shells: ['zsh'], home, env: process.env });
+    const paths = getMacShellPaths();
+    const env = { DEJAVU_SESSION: 's', DEJAVU_SHELL: 'zsh', DEJAVU_CWD: home, DEJAVU_COMMAND: 'echo recorded' };
+    expect(runHelper('command', env).status).toBe(0);
+
+    pauseMacShellTracking();
+    expect(runHelper('command', { ...env, DEJAVU_COMMAND: 'echo paused' }).status).not.toBe(0);
+    resumeMacShellTracking();
+
+    const config = loadConfig();
+    config.tracking.enabled = false;
+    saveConfig(config);
+    expect(runHelper('command', { ...env, DEJAVU_COMMAND: 'echo disabled' }).status).not.toBe(0);
+
+    const spool = readFileSync(paths.logPath, 'utf-8');
+    expect(spool).toContain('echo recorded');
+    expect(spool).not.toContain('echo paused');
+    expect(spool).not.toContain('echo disabled');
+  });
+
+  it('does not pair a dropped zsh command prompt with an earlier recorded command', () => {
+    const probe = spawnSync('zsh', ['--version'], { encoding: 'utf-8' });
+    if (probe.status !== 0) return;
+    enableMacShellHooks({ shells: ['zsh'], home, env: process.env });
+    const paths = getMacShellPaths();
+    // `false` records command+prompt(exit 1). The subshell runs while paused
+    // (its command record is dropped) but removes the pause file and exits
+    // 3: its prompt must also be dropped, or ingestion would overwrite the
+    // stored exit status of `false`. `echo ok` then records normally.
+    const result = spawnSync('zsh', ['-f', '-c',
+      `. "${join(paths.hooksDir, 'dejavu.zsh')}"
+       _dejavu_preexec "false"; false; _dejavu_precmd
+       : > "${paths.pausePath}"
+       _dejavu_preexec "(rm \\"${paths.pausePath}\\"; exit 3)"; (rm "${paths.pausePath}"; exit 3); _dejavu_precmd
+       _dejavu_preexec "echo ok"; echo ok; _dejavu_precmd
+      `], {
+      encoding: 'utf-8',
+      env: { ...process.env, PATH: `${join(process.execPath, '..')}:${process.env.PATH || '/usr/bin:/bin'}` },
+      timeout: 8000,
+    });
+    expect(result.status, result.stderr).toBe(0);
+    const records = readFileSync(paths.logPath, 'utf-8')
+      .trim().split('\n').map((line) => JSON.parse(line) as Record<string, unknown>);
+    const commands = records.filter((record) => record.kind === 'command');
+    const prompts = records.filter((record) => record.kind === 'prompt_at');
+    expect(commands.map((record) => record.command)).toEqual(['false', 'echo ok']);
+    expect(prompts.map((record) => record.exit)).toEqual([1, 0]);
+  });
+
+  it('captures the full multiline Bash command text under lithist', () => {
+    const probe = spawnSync('bash', ['--version'], { encoding: 'utf-8' });
+    if (probe.status !== 0) return;
+    enableMacShellHooks({ shells: ['bash'], home, env: process.env });
+    const result = spawnSync('bash', ['--noprofile', '--norc', '-i'], {
+      cwd: home,
+      encoding: 'utf-8',
+      input: '. "$HOME/.bash_profile"\nshopt -s lithist\nfor x in ok; do\necho "$x"\ndone\nexit 0\n',
+      env: { ...process.env, PATH: `${dirname(process.execPath)}:${process.env.PATH || '/usr/bin:/bin'}` },
+      timeout: 8000,
+    });
+    expect(result.status, result.stderr).toBe(0);
+    const records = readFileSync(getMacShellPaths().logPath, 'utf-8')
+      .trim().split('\n').map((line) => JSON.parse(line) as Record<string, unknown>);
+    const commands = records.filter((record) => record.kind === 'command');
+    expect(commands.map((record) => record.command)).toContain('for x in ok; do\necho "$x"\ndone');
+  });
 
   it('executes the zsh hook end-to-end when zsh is installed', () => {
     const probe = spawnSync('zsh', ['--version'], { encoding: 'utf-8' });

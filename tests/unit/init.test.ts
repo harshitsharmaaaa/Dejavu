@@ -6,8 +6,17 @@ import { tmpdir } from 'os';
 import { runMigrations } from '../../src/core/db/migrations.js';
 import { Store } from '../../src/core/db/store.js';
 import { runInit } from '../../src/cli/commands/init.js';
-import { saveConfig, defaultConfig } from '../../src/core/config/config.js';
+import { saveConfig, defaultConfig, loadConfig } from '../../src/core/config/config.js';
 import { getDatabasePath } from '../../src/core/paths/paths.js';
+
+function countCommands(): number {
+  const db = new Database(getDatabasePath(), { readonly: true });
+  try {
+    return (db.prepare('SELECT COUNT(*) AS count FROM terminal_commands').get() as { count: number }).count;
+  } finally {
+    db.close();
+  }
+}
 
 describe('dejavu init onboarding and re-initialization', () => {
   let tempDir: string;
@@ -85,6 +94,59 @@ describe('dejavu init onboarding and re-initialization', () => {
     expect(output.join('\n')).toContain('Warning: could not read branches for repo1');
     expect(output.join('\n')).toContain('Repositories indexed: 0');
     expect(output.join('\n')).toContain('DEJAVU INITIALIZATION COMPLETE WITH WARNINGS');
+  }, 20000);
+
+  it('honors history.importOnInit=false during onboarding and imports when enabled', async () => {
+    const config = structuredClone(defaultConfig);
+    config.history.importOnInit = false;
+    saveConfig(config);
+
+    const home = join(tempDir, 'home');
+    mkdirSync(home, { recursive: true });
+    writeFileSync(join(home, '.zsh_history'), `: 1767000000:0;echo history-canary\n`, 'utf-8');
+    const originalHome = process.env.HOME;
+    const originalShell = process.env.SHELL;
+    const originalHistfile = process.env.HISTFILE;
+    process.env.HOME = home;
+    process.env.SHELL = '/bin/zsh';
+    delete process.env.HISTFILE;
+    const output: string[] = [];
+    const log = vi.spyOn(console, 'log').mockImplementation((...args) => {
+      output.push(args.map(String).join(' '));
+    });
+    try {
+      await runInit({
+        nonInteractive: true,
+        scanRoot: [tempDir],
+        skipGithub: true,
+        skipShell: true,
+      });
+      expect(output.join('\n')).toContain('Native history import is disabled by history.importOnInit=false');
+      expect(countCommands()).toBe(0);
+
+      if (process.platform === 'darwin') {
+        const enabledConfig = loadConfig();
+        enabledConfig.history.importOnInit = true;
+        saveConfig(enabledConfig);
+        output.length = 0;
+        await runInit({
+          nonInteractive: true,
+          scanRoot: [tempDir],
+          skipGithub: true,
+          skipShell: true,
+        });
+        expect(output.join('\n')).toContain('Shell history entries indexed: 1');
+        expect(countCommands()).toBe(1);
+      }
+    } finally {
+      log.mockRestore();
+      if (originalHome === undefined) delete process.env.HOME;
+      else process.env.HOME = originalHome;
+      if (originalShell === undefined) delete process.env.SHELL;
+      else process.env.SHELL = originalShell;
+      if (originalHistfile === undefined) delete process.env.HISTFILE;
+      else process.env.HISTFILE = originalHistfile;
+    }
   }, 20000);
 
   it('does not persist projects opted out or excluded by full path', async () => {

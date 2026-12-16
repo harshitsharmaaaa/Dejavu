@@ -171,6 +171,50 @@ describe('macOS shell history parsers', () => {
     expect(entries[5].timestampKind).toBe('observed');
   });
 
+  it('joins zsh continuations before header detection and decodes plain leading-colon escapes', () => {
+    const content = [
+      ': 1700000000:0;echo "start\\',
+      ': 1700000001:0;literal not a header"',
+      '\\: noop',
+      'plain next',
+    ].join('\n') + '\n';
+    const entries = parseZshHistory(content, '2024-05-01T00:00:00.000Z');
+    expect(entries.map((entry) => entry.command)).toEqual([
+      'echo "start\n: 1700000001:0;literal not a header"',
+      ': noop',
+      'plain next',
+    ]);
+    expect(entries[0].timestampKind).toBe('observed');
+    expect(entries[0].executedAt).toBe(new Date(1700000000 * 1000).toISOString());
+    expect(entries[1].timestampKind).toBe('inferred');
+  });
+
+  it('keeps even trailing backslashes as separate untimestamped bash records', () => {
+    const content = ['echo a\\\\', 'echo next', 'echo one\\', 'joined'].join('\n') + '\n';
+    const entries = parseBashHistory(content, '2024-05-01T00:00:00.000Z');
+    expect(entries.map((entry) => entry.command)).toEqual([
+      'echo a\\\\',
+      'echo next',
+      'echo one\njoined',
+    ]);
+  });
+
+  it('preserves blank lines inside a timestamped lithist command', () => {
+    const content = [
+      '#1700000002',
+      'printf "%s\\n\\nend" \\',
+      '',
+      'tail"',
+      '#1700000003',
+      'next command',
+    ].join('\n') + '\n';
+    const entries = parseBashHistory(content, '2024-05-01T00:00:00.000Z');
+    expect(entries).toHaveLength(2);
+    expect(entries[0].command).toBe('printf "%s\\n\\nend" \\\n\ntail"');
+    expect(entries[0].timestampKind).toBe('observed');
+    expect(entries[1].command).toBe('next command');
+  });
+
   it('handles fish escapes, empty commands and folded continuation lines', () => {
     const content = [
       '- cmd: echo\\\\nliteral\\nline',

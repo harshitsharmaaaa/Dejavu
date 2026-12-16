@@ -57,16 +57,26 @@ export function activeShellName(env: NodeJS.ProcessEnv = process.env): string {
   return raw || 'zsh';
 }
 
-/** Detected shells on macOS. Never probes PowerShell. */
-export function detectMacShells(env: NodeJS.ProcessEnv = process.env): DetectedShell[] {
+/**
+ * Detected shells on macOS. Never probes PowerShell. `probeVersions: false`
+ * skips the per-shell `--version` process probe for surfaces that only need
+ * availability (the TUI refreshes diagnostics without blocking on subprocesses).
+ */
+export function detectMacShells(
+  env: NodeJS.ProcessEnv = process.env,
+  options: { probeVersions?: boolean } = {},
+): DetectedShell[] {
   const active = activeShellName(env);
   const historyPaths = resolveDefaultHistoryPaths(env, homeDir(env));
+  const probe = options.probeVersions !== false;
   return (['zsh', 'bash', 'fish'] as const).map((name) => {
     const executable = findExecutableInPath(name, env);
     return {
       name,
       executable,
-      version: executable ? probeVersion(executable) : null,
+      version: executable
+        ? (probe ? probeVersion(executable) : shellVersionCache.get(executable) ?? null)
+        : null,
       available: Boolean(executable),
       active: active === name,
       historyFiles: historyPaths[name].filter((file) => existsSync(file)),

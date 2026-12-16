@@ -1,9 +1,11 @@
 import { Command, InvalidArgumentError } from 'commander';
-import { existsSync, unlinkSync } from 'fs';
+import { existsSync, mkdirSync, unlinkSync } from 'fs';
+import { dirname } from 'path';
 import { withServices } from '../../services/context.js';
 import { databaseStats, runCleanup } from '../../services/database.js';
 import { PURGE_TABLES } from '../../core/db/store.js';
 import { getPlatformAdapter } from '../../platform/index.js';
+import { withSpoolLockSync } from '../../shell/spoolLock.js';
 
 /** Commander parser for --days: a positive integer is the only valid value. */
 export function parsePurgeDays(value: string): number {
@@ -57,8 +59,19 @@ export function registerPurgeCommand(program: Command): void {
           const result = runCleanup(context, { confirm: true, olderThanDays: options.days, includeGit: true });
           for (const [table, count] of Object.entries(result.removed)) console.log(`  ${table}: ${count} row(s) removed`);
         } else {
-          context.store.purge(null);
-          const spoolCleared = clearSpool();
+          // Join the spool lock used by the hook helper, scrubber and
+          // ingester so deletion and checkpoint clearing form one completion
+          // boundary: a concurrent privacy scrub cannot rename a filtered copy
+          // back after purge returns, and ingestion cannot repopulate between
+          // table clearing and spool removal.
+          const { logPath } = getPlatformAdapter().shellPaths;
+          mkdirSync(dirname(logPath), { recursive: true, mode: 0o700 });
+          let spoolCleared = false;
+          withSpoolLockSync(logPath, () => {
+            context.store.purge(null);
+            spoolCleared = clearSpool();
+            context.store.resetIngestionCheckpointsForFile(logPath);
+          });
           console.log('Collected activity purged explicitly: ' + PURGE_TABLES.join(', ') + '.');
           console.log(spoolCleared ? 'Raw shell spool removed.' : 'Raw shell spool was absent or could not be removed.');
           console.log('Preserved: projects, repositories, config and migration history.');

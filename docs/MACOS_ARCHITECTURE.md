@@ -256,7 +256,8 @@ from the adapter plus this environment snapshot.
   installed by default and never during `init`. `enable` writes
   `~/Library/LaunchAgents/dev.dejavu.sync.plist` (interval, absolute node and
   CLI paths, log path, and an `EnvironmentVariables` dictionary containing
-  only the current login-shell `PATH`, XML-escaped; no other environment
+  only the `PATH` captured from the process running `background enable`
+  (not necessarily a login-shell `PATH`), XML-escaped; no other environment
   variables or secrets are copied), loads it with `launchctl bootstrap
   gui/<uid>` and **never uses sudo/root**. `enable` verifies both the
   `launchctl bootstrap` result and that launchd reports the job loaded; on

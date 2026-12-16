@@ -73,12 +73,14 @@ export function getDefaultScanRootCandidates(platform: string = process.platform
 
 function identityKeyForDirectory(path: string, platform: string): string | null {
   try {
-    const stats = statSync(path);
+    // BigInt metadata: NTFS file IDs can exceed 2^53, where Number loses
+    // precision and distinct directories could collide into one identity.
+    const stats = statSync(path, { bigint: true });
     if (!stats.isDirectory()) return null;
     // inode identity collapses alternate spellings (case aliases, symlinks and
     // `~` forms) of the same directory while keeping distinct case-sensitive
     // directories separate.
-    if (stats.ino !== 0) return `inode:${stats.dev}:${stats.ino}`;
+    if (stats.ino !== BigInt(0)) return `inode:${stats.dev}:${stats.ino}`;
     const real = realpathSync.native(path);
     return `real:${platform === 'win32' ? real.toLowerCase() : real}`;
   } catch {

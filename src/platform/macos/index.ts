@@ -21,6 +21,7 @@ import {
   disableLaunchAgent,
   enableLaunchAgent,
   getLaunchAgentStatus,
+  getLaunchAgentStatusAsync,
 } from './system/background.js';
 import type {
   BackgroundServiceResult,
@@ -58,20 +59,26 @@ const shellIntegration: PlatformShellIntegration = {
   resume: resumeMacShellIntegration,
 };
 
+function toBackgroundStatus(status: ReturnType<typeof getLaunchAgentStatus>): BackgroundServiceStatus {
+  return {
+    supported: true,
+    platformId: 'darwin',
+    installed: status.installed,
+    loaded: status.loaded,
+    label: status.label,
+    plistPath: status.plistPath,
+    intervalMinutes: status.intervalMinutes,
+    detail: status.detail,
+  };
+}
+
 const background: PlatformBackgroundService = {
   supported: true,
   status(): BackgroundServiceStatus {
-    const status = getLaunchAgentStatus();
-    return {
-      supported: true,
-      platformId: 'darwin',
-      installed: status.installed,
-      loaded: status.loaded,
-      label: status.label,
-      plistPath: status.plistPath,
-      intervalMinutes: status.intervalMinutes,
-      detail: status.detail,
-    };
+    return toBackgroundStatus(getLaunchAgentStatus());
+  },
+  async statusAsync(): Promise<BackgroundServiceStatus> {
+    return toBackgroundStatus(await getLaunchAgentStatusAsync());
   },
   enable(options): BackgroundServiceResult {
     const result = enableLaunchAgent(options);

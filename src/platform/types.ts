@@ -49,6 +49,8 @@ export interface ShellIntegrationStatus {
   enabledProfiles: string[];
   enabledShells: string[];
   checkpointSource: string;
+  /** Present when the active installation differs from the current data directory or is ambiguous. */
+  controlWarning?: string;
 }
 
 export interface ShellIntegrationResult {
@@ -87,6 +89,8 @@ export interface BackgroundServiceResult {
 export interface PlatformBackgroundService {
   readonly supported: boolean;
   status(): BackgroundServiceStatus;
+  /** Optional non-blocking status probe for UI refresh loops. */
+  statusAsync?(): Promise<BackgroundServiceStatus>;
   enable(options?: { intervalMinutes?: number }): BackgroundServiceResult;
   disable(): BackgroundServiceResult;
 }

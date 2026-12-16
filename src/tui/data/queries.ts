@@ -7,14 +7,17 @@
  */
 
 import type Database from 'better-sqlite3';
+import { execFile } from 'child_process';
 import { existsSync } from 'fs';
+import { release } from 'os';
 import { openDatabase } from '../../core/db/database.js';
 import { runMigrations } from '../../core/db/migrations.js';
 import { Store } from '../../core/db/store.js';
 import { getAppDataDir, getDatabasePath } from '../../core/paths/paths.js';
-import { detectEnvironment, type DetectedEnvironment } from '../../core/env/detect.js';
+import { parseGitHubAuthStatus } from '../../core/env/detect.js';
 import { getPlatformAdapter } from '../../platform/index.js';
-import { activeShellName } from '../../platform/macos/system/shells.js';
+import { activeShellName, detectMacShells } from '../../platform/macos/system/shells.js';
+import type { ShellIntegrationStatus } from '../../platform/types.js';
 import { isAdminCommand, isFixturePath } from '../lib/filters.js';
 import { localDateKey, normalizeQuery } from '../lib/search.js';
 import { loadConfig } from '../../core/config/config.js';
@@ -87,29 +90,118 @@ function latestBranches(db: Db): Map<string, string> {
   return result;
 }
 
+/**
+ * Process-based diagnostics collected off the snapshot path.
+ *
+ * `loadSnapshot()` must stay free of synchronous subprocess probes (`gh`,
+ * shell `--version`, `launchctl`): the dashboard calls it on every refresh and
+ * render tick, and a slow probe would freeze terminal input. `refreshDiagnosticsProbe()`
+ * gathers these results asynchronously and `loadSnapshot()` reads the latest
+ * cache; before the first probe completes, safe probe-free defaults are shown.
+ */
+interface TuiEnvironmentProbe {
+  osRelease: string;
+  shell: string;
+  shells: ReturnType<typeof detectMacShells>;
+  ghAvailable: boolean;
+  ghAuthenticated: boolean;
+}
+
+interface DiagnosticsCache {
+  environment: TuiEnvironmentProbe | null;
+  shellStatus: ShellIntegrationStatus | null;
+  background: { installed: boolean; loaded: boolean } | null;
+}
+
+let diagnosticsCache: DiagnosticsCache | null = null;
+let diagnosticsRefresh: Promise<void> | null = null;
+
+function execProbe(cmd: string, args: string[]): Promise<string | null> {
+  return new Promise((resolve) => {
+    try {
+      execFile(cmd, args, {
+        encoding: 'utf-8',
+        timeout: 1500,
+        maxBuffer: 1024 * 256,
+        windowsHide: true,
+        env: { ...process.env, GH_NO_UPDATE_NOTIFIER: '1' },
+      }, (error, stdout, stderr) => {
+        if (error) { resolve(null); return; }
+        const combined = `${stdout ?? ''}${stderr ?? ''}`.trim();
+        resolve(combined.length > 0 ? combined : null);
+      });
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+async function detectTuiEnvironment(): Promise<TuiEnvironmentProbe> {
+  const isMac = process.platform === 'darwin';
+  const isWindows = process.platform === 'win32';
+  const shell = isWindows
+    ? (process.env.SHELL || 'powershell')
+    : isMac
+      ? activeShellName(process.env)
+      : (process.env.SHELL || 'bash');
+  const shells = isMac ? detectMacShells(process.env, { probeVersions: false }) : [];
+  const ghVersion = await execProbe('gh', ['--version']);
+  const ghAvailable = Boolean(ghVersion);
+  let ghAuthenticated = false;
+  if (ghAvailable) {
+    const authStatus = await execProbe('gh', ['auth', 'status']);
+    if (authStatus) ghAuthenticated = parseGitHubAuthStatus(authStatus).authenticated;
+  }
+  return { osRelease: release(), shell, shells, ghAvailable, ghAuthenticated };
+}
+
+/**
+ * Refresh cached process-based diagnostics without blocking the render path.
+ * Concurrent callers share one in-flight probe; failures keep safe defaults.
+ */
+export function refreshDiagnosticsProbe(): Promise<void> {
+  if (diagnosticsRefresh) return diagnosticsRefresh;
+  const adapter = getPlatformAdapter();
+  diagnosticsRefresh = (async () => {
+    let environment: TuiEnvironmentProbe | null = null;
+    try { environment = await detectTuiEnvironment(); } catch { environment = null; }
+    let shellStatus: ShellIntegrationStatus | null = null;
+    try { shellStatus = adapter.shellIntegration.getStatus(); } catch { shellStatus = null; }
+    let background: { installed: boolean; loaded: boolean } | null = null;
+    try {
+      const status = adapter.background.statusAsync
+        ? await adapter.background.statusAsync()
+        : adapter.background.status();
+      background = { installed: status.installed, loaded: status.loaded };
+    } catch {
+      background = null;
+    }
+    diagnosticsCache = { environment, shellStatus, background };
+  })().finally(() => {
+    diagnosticsRefresh = null;
+  });
+  return diagnosticsRefresh;
+}
+
 function buildPlatformDiagnostics(
-  environment: DetectedEnvironment | null,
+  environment: TuiEnvironmentProbe | null,
   lastSyncAt: string | null,
-  probe = true,
+  probedShellStatus: ShellIntegrationStatus | null = null,
+  probedBackground: { installed: boolean; loaded: boolean } | null = null,
 ): PlatformDiagnostics {
   const adapter = getPlatformAdapter();
   const capabilities = adapter.capabilities;
-  // Fallback diagnostics must be probe-free: a failing/hanging shell or
-  // launchctl query inside the error path would turn a recoverable database
-  // error into a crash. `probe` is false only for `emptySnapshot`.
+  // Probe-free: uses only filesystem state and the latest cached probe, so
+  // error/fallback snapshots never spawn processes or leak raw errors.
   const shellPaths = adapter.shellPaths;
-  let shellStatus = {
+  const shellStatus = probedShellStatus ?? {
     isEnabled: false,
     isPaused: false,
     moduleExists: false,
     checkpointSource: shellPaths.checkpointSource,
     logPath: shellPaths.logPath,
   };
-  let background = { installed: false, loaded: false };
-  if (probe) {
-    try { shellStatus = adapter.shellIntegration.getStatus(); } catch { /* keep safe defaults */ }
-    try { background = adapter.background.status(); } catch { /* keep safe defaults */ }
-  }
+  const background = probedBackground ?? { installed: false, loaded: false };
   const activeShell = environment?.shell || (process.platform === 'darwin' ? activeShellName(process.env) : 'powershell');
   const shells = environment?.shells || [];
   return {
@@ -170,7 +262,7 @@ export function emptySnapshot(): DashboardSnapshot {
     tracking: { isEnabled: false, isPaused: false },
     github: { lastSyncAt: null, hasData: false, isStale: true, syncedPrs: 0, syncedReviews: 0, syncedChecks: 0 },
     health: { database: 'unknown', github: 'unknown', tracking: 'unknown' },
-    diagnostics: buildPlatformDiagnostics(null, null, false),
+    diagnostics: buildPlatformDiagnostics(null, null),
     context: {
       handoff: null, lifecycle: {}, worktreeCount: 0, handoffCount: 0,
       sync: { partial: false, lastSuccessAt: null, pending: 0 }, exclusions: 0,
@@ -432,9 +524,15 @@ export function loadSnapshot(): DashboardSnapshot {
       isAdmin: isAdminCommand(text(row.command), nullableText(row.cwd)),
     }));
 
-    const shellStatus = getPlatformAdapter().shellIntegration.getStatus();
-    let environment: DetectedEnvironment | null = null;
-    try { environment = detectEnvironment(); } catch { environment = null; }
+    const adapter = getPlatformAdapter();
+    const probed = diagnosticsCache;
+    const shellStatus = probed?.shellStatus ?? {
+      isEnabled: false,
+      isPaused: false,
+      moduleExists: false,
+      checkpointSource: adapter.shellPaths.checkpointSource,
+      logPath: adapter.shellPaths.logPath,
+    };
     const syncMeta = store.getSyncMetadata('github_last_sync');
     const lastSyncAt = syncMeta?.value ?? null;
     const syncedPrs = store.count('pull_requests');
@@ -485,7 +583,12 @@ export function loadSnapshot(): DashboardSnapshot {
       tracking: { isEnabled: shellStatus.isEnabled, isPaused: shellStatus.isPaused },
       github: { lastSyncAt, hasData, isStale, syncedPrs, syncedReviews, syncedChecks },
       health,
-      diagnostics: buildPlatformDiagnostics(environment, lastSyncAt),
+      diagnostics: buildPlatformDiagnostics(
+        probed?.environment ?? null,
+        lastSyncAt,
+        probed?.shellStatus ?? null,
+        probed?.background ?? null,
+      ),
       context: contextForSnapshot(store, db, genuine),
     };
   } catch {

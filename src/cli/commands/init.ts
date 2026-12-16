@@ -136,8 +136,12 @@ export async function runInit(options: InitOptions = {}): Promise<{ gitRepositor
   saveConfig(config);
 
   // STEP 4 — Import historical terminal history
+  // Honor the persisted historical-import preference before invoking any
+  // native collector: onboarding must not import history when the user opted
+  // out via `history.importOnInit=false`.
   let historyCount = 0;
-  if (!options.skipHistory && shellAvailable) {
+  const importHistoryAllowed = config.history.importOnInit !== false;
+  if (!options.skipHistory && importHistoryAllowed && shellAvailable) {
     console.log(isWindows
       ? '\n[STEP 4/10] Discovering historical PowerShell history...'
       : '\n[STEP 4/10] Discovering historical shell history (Zsh, Bash, Fish)...');
@@ -160,6 +164,9 @@ export async function runInit(options: InitOptions = {}): Promise<{ gitRepositor
     }
   } else {
     console.log('\n[STEP 4/10] Historical terminal history import skipped.');
+    if (!importHistoryAllowed) {
+      console.log('  Native history import is disabled by history.importOnInit=false.');
+    }
     if (!shellAvailable) {
       console.log(isWindows
         ? '  No PowerShell host available to own PSReadLine history.'

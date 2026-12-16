@@ -1,3 +1,6 @@
+import { existsSync, mkdirSync, mkdtempSync, rmSync, statSync, symlinkSync, writeFileSync } from 'fs';
+import { tmpdir } from 'os';
+import { join } from 'path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { createHarness, type TestHarness } from '../support/context.js';
 import { buildBriefing } from '../../src/services/briefing.js';
@@ -315,6 +318,40 @@ describe('v0.3 shared intelligence services', () => {
     h.store.upsertRepository('/dev/projects/demo', 'owner/lower');
     expect(h.store.findRepositoryForPath('/dev/Projects/demo/src/main.ts')?.fullName).toBe('owner/upper');
     expect(h.store.findRepositoryForPath('/dev/projects/demo/src/main.ts')?.fullName).toBe('owner/lower');
+  });
+
+  it.runIf(process.platform !== 'win32')('resolves symlink and case-variant aliases to the indexed project on POSIX', () => {
+    const root = mkdtempSync(join(tmpdir(), 'dejavu-identity-'));
+    try {
+      const demo = join(root, 'Projects', 'demo');
+      mkdirSync(join(demo, 'src'), { recursive: true });
+      writeFileSync(join(demo, 'src', 'main.ts'), 'x', 'utf-8');
+      const aliasRoot = join(root, 'linked');
+      symlinkSync(join(root, 'Projects'), aliasRoot);
+
+      h.store.upsertProject(demo, 'demo', 'scan');
+      h.store.upsertRepository(demo, 'owner/demo');
+
+      // Symlink alias of the project root resolves to the indexed project.
+      expect(h.store.findProjectForPath(join(aliasRoot, 'demo', 'src', 'main.ts'))?.name).toBe('demo');
+      expect(h.store.findRepositoryForPath(join(aliasRoot, 'demo', 'src', 'main.ts'))?.fullName).toBe('owner/demo');
+
+      // Case variant: identical directory on a case-insensitive volume
+      // (same inode) must match; a truly distinct directory must not.
+      const variant = join(root, 'projects', 'demo', 'src', 'main.ts');
+      const sameDirectory = existsSync(join(root, 'projects', 'demo'))
+        && statSync(join(root, 'projects', 'demo'), { bigint: true }).ino
+          === statSync(demo, { bigint: true }).ino;
+      if (sameDirectory) {
+        expect(h.store.findProjectForPath(variant)?.name).toBe('demo');
+        expect(h.store.findRepositoryForPath(variant)?.fullName).toBe('owner/demo');
+      } else {
+        expect(h.store.findProjectForPath(variant)).toBeNull();
+        expect(h.store.findRepositoryForPath(variant)).toBeNull();
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 
   it('matches multiple FTS terms without requiring a literal AND phrase', () => {

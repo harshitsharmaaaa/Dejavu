@@ -1,11 +1,13 @@
 /** macOS shell integration adapter (Zsh, Bash, Fish hooks). */
 
 import { existsSync } from 'fs';
+import { dirname } from 'path';
 import type {
   ShellIntegrationResult,
   ShellIntegrationStatus,
 } from '../../types.js';
 import {
+  detectInstalledMacHookInstallation,
   disableMacShellHooks,
   enableMacShellHooks,
   getEnabledMacRcProfiles,
@@ -15,6 +17,7 @@ import {
   MACOS_CHECKPOINT_SOURCE,
   pauseMacShellTracking,
   resumeMacShellTracking,
+  sameMacShellPaths,
 } from './hooks.js';
 import { isAnyMacShellAvailable } from '../system/shells.js';
 import { loadConfig } from '../../../core/config/config.js';
@@ -27,11 +30,22 @@ function shellForRcPath(path: string): string {
 }
 
 export function getMacShellStatus(): ShellIntegrationStatus {
-  const paths = getMacShellPaths();
-  const enabledProfiles = getEnabledMacRcProfiles();
+  const current = getMacShellPaths();
+  const installed = detectInstalledMacHookInstallation();
+  const mismatch = installed.profiles.length > 0
+    && (!installed.paths || !sameMacShellPaths(installed.paths, current));
+  // Report the installation the markers actually source. If it differs from
+  // the current APPDATA, controls will refuse to act on the wrong store; show
+  // the real installation and a warning rather than falsely reporting the
+  // current store as enabled/disabled.
+  const paths = mismatch && installed.paths ? installed.paths : current;
+  const enabledProfiles = mismatch ? installed.profiles : getEnabledMacRcProfiles();
   const enabledShells = Array.from(new Set(enabledProfiles.map(shellForRcPath)));
-  const config = loadConfig();
-  const moduleExists = hookFilesExist(paths);
+  let config = loadConfig();
+  if (mismatch && installed.paths) {
+    config = loadConfig(`${dirname(dirname(paths.logPath))}/config.json`);
+  }
+  const moduleExists = mismatch && !installed.paths ? false : hookFilesExist(paths);
   // Effective tracking requires all of: installed hook files, at least one
   // patched profile, and an explicit enabled/installed config state. A leftover
   // rc marker after `tracking.enabled=false` is installation evidence only.
@@ -39,7 +53,14 @@ export function getMacShellStatus(): ShellIntegrationStatus {
     && enabledProfiles.length > 0
     && config.tracking.enabled
     && config.tracking.shellIntegration;
-  const isPaused = isMacShellTrackingPaused();
+  const isPaused = mismatch && installed.paths
+    ? existsSync(paths.pausePath) || config.tracking.paused === true
+    : isMacShellTrackingPaused();
+  const controlWarning = !mismatch
+    ? undefined
+    : installed.paths
+      ? `Shell integration is installed for data directory ${dirname(dirname(installed.paths.logPath))}, not the current ${dirname(dirname(current.logPath))}. Run pause/resume/disable with APPDATA matching that installation.`
+      : 'Managed shell profile markers exist, but the sourced hook path could not be identified unambiguously.';
   return {
     platform: 'darwin',
     shellLabel: 'Zsh / Bash / Fish',
@@ -52,6 +73,7 @@ export function getMacShellStatus(): ShellIntegrationStatus {
     enabledProfiles,
     enabledShells,
     checkpointSource: MACOS_CHECKPOINT_SOURCE,
+    ...(controlWarning ? { controlWarning } : {}),
   };
 }
 
