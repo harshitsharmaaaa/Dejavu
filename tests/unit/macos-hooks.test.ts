@@ -522,6 +522,10 @@ describe.runIf(process.platform === 'darwin')('macOS shell hooks and integration
         },
         stdio: 'ignore',
       });
+      const helperDone = new Promise<number | null>((resolve, reject) => {
+        helper!.on('error', reject);
+        helper!.on('close', resolve);
+      });
       // The helper has read an enabled config and is waiting for the lock.
       // Opt out while it waits: it must reload config inside the lock and drop
       // the event instead of writing one last record after the user disabled
@@ -534,10 +538,7 @@ describe.runIf(process.platform === 'darwin')('macOS shell hooks and integration
 
       writeFileSync(release, 'release');
       await exit;
-      await new Promise<void>((resolve, reject) => {
-        helper!.on('error', reject);
-        helper!.on('close', () => resolve());
-      });
+      await helperDone;
       expect(existsSync(paths.logPath)).toBe(false);
     } finally {
       try { writeFileSync(release, 'release'); } catch { /* already released */ }
