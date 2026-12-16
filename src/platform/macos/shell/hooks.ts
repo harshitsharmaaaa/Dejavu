@@ -94,7 +94,7 @@ function shellDoubleQuoteEscape(value: string): string {
 export function buildHookHelper(paths: MacShellPaths = getMacShellPaths()): string {
   return String.raw`#!/usr/bin/env node
 // DEJAVU shell hook helper (macOS). Generated automatically. Do not edit.
-import { appendFileSync, closeSync, existsSync, fsyncSync, linkSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmdirSync, statSync, unlinkSync, writeSync } from 'node:fs';
+import { appendFileSync, closeSync, existsSync, fsyncSync, linkSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { dirname, join } from 'node:path';
 
@@ -317,6 +317,11 @@ function parseCandidate(content) {
 
 function publishRecoveryCandidate() {
   const dir = ensureRecoveryDir();
+  // Test-only pre-publish barrier (no-op unless its env var is set): pause
+  // after obtaining the directory path, before creating the candidate.
+  // Mirrors spoolLock.ts.
+  const prePublishBarrierDir = process.env.DEJAVU_SPOOL_LOCK_TEST_PRE_PUBLISH_BARRIER_DIR;
+  if (prePublishBarrierDir) signalTestBarrier(prePublishBarrierDir);
   const rand = randomBytes(8).toString('hex');
   const token = process.pid + '\n' + Date.now() + '\n' + rand + '\n';
   const path = join(dir, 'c-' + process.pid + '-' + rand);
@@ -345,6 +350,14 @@ function evaluateCandidates(dir) {
   for (const name of names) {
     if (!name.startsWith('c-')) continue;
     const path = join(dir, name);
+    // Read before stat so a completed candidate's ordering mtime reflects
+    // its final write. Mirrors spoolLock.ts.
+    let content;
+    try {
+      content = readFileSync(path, 'utf8');
+    } catch {
+      continue;
+    }
     let stat;
     try {
       stat = statSync(path);
@@ -352,12 +365,7 @@ function evaluateCandidates(dir) {
       continue;
     }
     if (!stat.isFile()) continue;
-    let parsed = null;
-    try {
-      parsed = parseCandidate(readFileSync(path, 'utf8'));
-    } catch {
-      continue;
-    }
+    const parsed = parseCandidate(content);
     if (parsed && pidIsAlive(parsed.pid)) {
       contenders.push({ path, mtimeMs: stat.mtimeMs });
     } else if (parsed) {
@@ -377,10 +385,13 @@ function isRecoveryWinner(session) {
   return evaluateCandidates(session.dir).winnerPath === session.path;
 }
 
+// Release only our own candidate. The recovery directory is intentionally
+// retained: a publisher may already hold its path and be about to create a
+// candidate inside it, so rmdir here would race that creation (ENOENT).
+// Mirrors spoolLock.ts.
 function releaseRecoverySession(session) {
   if (!session) return;
   try { unlinkSync(session.path); } catch { /* ignore */ }
-  try { rmdirSync(session.dir); } catch { /* ignore: not empty or already gone */ }
 }
 
 // Test-only barrier (no-op unless DEJAVU_SPOOL_LOCK_TEST_BARRIER_DIR is set):
@@ -389,6 +400,10 @@ function releaseRecoverySession(session) {
 function testBarrierAfterPublish(session) {
   const barrierDir = process.env.DEJAVU_SPOOL_LOCK_TEST_BARRIER_DIR;
   if (!barrierDir) return;
+  signalTestBarrier(barrierDir);
+}
+
+function signalTestBarrier(barrierDir) {
   try {
     mkdirSync(barrierDir, { recursive: true, mode: 0o700 });
     const stamp = process.pid + '-' + randomBytes(4).toString('hex');

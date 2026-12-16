@@ -671,6 +671,9 @@ describe.runIf(process.platform === 'darwin')('macOS shell hooks and integration
     expect(helper).toContain('evaluateCandidates');
     expect(helper).toContain(".recover.d");
     expect(helper).not.toContain('acquireRecoveryLock');
+    // Normal candidate release must never remove the recovery directory:
+    // a publisher may already hold its path (see spoolLock.ts lifecycle fix).
+    expect(helper).not.toContain('rmdirSync');
     expect(helper).toContain('[REDACTED]');
     expect(helper).not.toContain('process.stdout.write');
   });

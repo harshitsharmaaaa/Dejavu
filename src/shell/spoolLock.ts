@@ -10,7 +10,6 @@ import {
   readdirSync,
   readFileSync,
   renameSync,
-  rmdirSync,
   statSync,
   unlinkSync,
   writeSync,
@@ -276,9 +275,16 @@ function releaseLockFile(lockPath: string, token: string): void {
  *   until its mtime is older than the grace period, after which it is
  *   abandoned. A stalled publisher that later completes its write gets a
  *   fresh mtime, so it sorts after anyone who legitimately won meanwhile.
- * - An exact mtime tie for the minimum yields no winner. With kernel
- *   nanosecond timestamps this is practically unreachable; failing safe
- *   (timeout) is preferable to electing two winners.
+ * - An exact mtime tie for the minimum yields no winner. The protocol does
+ *   not rely on any particular timestamp resolution: on a filesystem whose
+ *   timestamps are identical for two publications, readers still observe
+ *   the same mtime for the same inode, so the tie is detected identically
+ *   everywhere and fails safe (timeout) instead of electing two winners.
+ *   The spool and recovery directories are assumed to be on a local
+ *   filesystem with coherent same-host metadata visibility. As a backstop,
+ *   election alone never authorizes replacing a main lock whose recorded
+ *   owner PID is alive, so even a clock anomaly cannot let a reclaimer
+ *   overwrite a live holder's main lock.
  * - Releasing recovery unlinks only the releaser's own unique candidate
  *   file, so delayed cleanup can never remove a successor's claim.
  *
@@ -289,6 +295,7 @@ function releaseLockFile(lockPath: string, token: string): void {
 const RECOVERY_DIR_SUFFIX = '.recover.d';
 const CANDIDATE_PREFIX = 'c-';
 const TEST_BARRIER_ENV = 'DEJAVU_SPOOL_LOCK_TEST_BARRIER_DIR';
+const TEST_PRE_PUBLISH_BARRIER_ENV = 'DEJAVU_SPOOL_LOCK_TEST_PRE_PUBLISH_BARRIER_DIR';
 
 interface RecoveryCandidate {
   path: string;
@@ -352,6 +359,11 @@ function parseRecoveryCandidate(content: string): { pid: number; startMs: number
  */
 function publishRecoveryCandidate(lockPath: string): RecoverySession {
   const dir = ensureRecoveryDir(lockPath);
+  // Test-only hook (no-op unless the pre-publish barrier env var is set):
+  // pause after obtaining the directory path but before creating the
+  // candidate, reproducing the publisher-vs-last-releaser lifecycle race.
+  const prePublishBarrierDir = process.env[TEST_PRE_PUBLISH_BARRIER_ENV];
+  if (prePublishBarrierDir) signalTestBarrier(prePublishBarrierDir);
   const random = randomBytes(8).toString('hex');
   const token = `${process.pid}\n${Date.now()}\n${random}\n`;
   const path = join(dir, `${CANDIDATE_PREFIX}${process.pid}-${random}`);
@@ -385,6 +397,15 @@ function evaluateRecoveryCandidates(dir: string): RecoveryElection {
   for (const name of names) {
     if (!name.startsWith(CANDIDATE_PREFIX)) continue;
     const path = join(dir, name);
+    // Read before stat: for a candidate whose write has completed, the
+    // subsequent stat observes the final write mtime that orders the
+    // election, never a pre-write timestamp from an open-but-unwritten file.
+    let content: string;
+    try {
+      content = readFileSync(path, 'utf-8');
+    } catch {
+      continue; // Raced with the owner's release.
+    }
     let stat;
     try {
       stat = statSync(path);
@@ -392,12 +413,7 @@ function evaluateRecoveryCandidates(dir: string): RecoveryElection {
       continue; // Raced with the owner's release.
     }
     if (!stat.isFile()) continue;
-    let parsed: ReturnType<typeof parseRecoveryCandidate> = null;
-    try {
-      parsed = parseRecoveryCandidate(readFileSync(path, 'utf-8'));
-    } catch {
-      continue;
-    }
+    const parsed = parseRecoveryCandidate(content);
     if (parsed && pidIsAlive(parsed.pid)) {
       contenders.push({ path, name, pid: parsed.pid, startMs: parsed.startMs, token: parsed.token, mtimeMs: stat.mtimeMs });
     } else if (parsed) {
@@ -419,11 +435,17 @@ function isRecoveryWinner(session: RecoverySession): boolean {
   return evaluateRecoveryCandidates(session.dir).winner?.path === session.path;
 }
 
-/** Release only our own candidate; delayed cleanup cannot harm a successor. */
+/**
+ * Release only our own candidate; delayed cleanup cannot harm a successor.
+ * The recovery directory itself is intentionally never removed here: a
+ * publisher may already hold the directory path from ensureRecoveryDir()
+ * and be about to create its candidate inside it, so rmdir-ing an empty
+ * directory would race that creation and fail it with ENOENT. An empty
+ * retained directory is harmless.
+ */
 function releaseRecoverySession(session: RecoverySession | null): void {
   if (!session) return;
   try { unlinkSync(session.path); } catch { /* ignore */ }
-  try { rmdirSync(session.dir); } catch { /* ignore: not empty or already gone */ }
 }
 
 /**
@@ -434,8 +456,14 @@ function releaseRecoverySession(session: RecoverySession | null): void {
  * candidate publication, before the election decision. No-op otherwise.
  */
 function testBarrierAfterPublish(session: RecoverySession): void {
+  void session;
   const barrierDir = process.env[TEST_BARRIER_ENV];
   if (!barrierDir) return;
+  signalTestBarrier(barrierDir);
+}
+
+/** Signal readiness in a test barrier directory and wait for `go`. */
+function signalTestBarrier(barrierDir: string): void {
   try {
     mkdirSync(barrierDir, { recursive: true, mode: 0o700 });
     const stamp = `${process.pid}-${randomBytes(4).toString('hex')}`;

@@ -477,4 +477,199 @@ withSpoolLockSync(spoolPath, () => {
       rmSync(dir, { recursive: true, force: true });
     }
   }, 30000);
+
+  it('retains the recovery directory when the last candidate is released during another publisher pause', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'dejavu-recovery-lifecycle-'));
+    const spoolPath = join(dir, 'spool.jsonl');
+    const lockPath = `${spoolPath}.lock`;
+    const recoveryDir = spoolLockTestHooks.recoveryDirFor(lockPath);
+    const preBarrierDir = join(dir, 'pre-publish-barrier');
+    const children: ReturnType<typeof spawnLockScriptChild>[] = [];
+    try {
+      writeFileSync(spoolPath, '', 'utf-8');
+      seedStaleMainLock(spoolPath);
+      mkdirSync(recoveryDir, { recursive: true });
+
+      const holdScript = (insideName: string, releaseName: string) => `
+import { withSpoolLockSync } from ${JSON.stringify(lockModuleUrl)};
+import { existsSync, writeFileSync } from 'node:fs';
+const spoolPath = process.argv[1];
+const workDir = process.argv[2];
+const wait = new Int32Array(new SharedArrayBuffer(4));
+withSpoolLockSync(spoolPath, () => {
+  writeFileSync(workDir + '/${insideName}', 'inside');
+  while (!existsSync(workDir + '/${releaseName}')) Atomics.wait(wait, 0, 0, 5);
+});
+`;
+      // A obtains the recovery directory path, then pauses before creating
+      // its candidate (exact publisher side of the lifecycle race).
+      const publisher = spawnLockScriptChild(
+        holdScript('a-inside', 'release-a'),
+        [spoolPath, dir],
+        { DEJAVU_SPOOL_LOCK_TEST_PRE_PUBLISH_BARRIER_DIR: preBarrierDir },
+      );
+      children.push(publisher);
+      await waitForCondition(
+        () => existsSync(preBarrierDir) && readdirSync(preBarrierDir).some((n) => n.startsWith('ready-')),
+        'publisher A to pause after ensureRecoveryDir',
+      );
+      expect(listCandidateFiles(lockPath)).toEqual([]);
+
+      // B becomes a normal contender: it publishes the only candidate, wins
+      // election, replaces the stale main lock, runs, and releases — the
+      // last candidate release while A is paused mid-publication.
+      const releaser = spawnLockScriptChild(holdScript('b-inside', 'release-b'), [spoolPath, dir]);
+      children.push(releaser);
+      await waitForCondition(() => existsSync(join(dir, 'b-inside')), 'releaser B to enter');
+      writeFileSync(join(dir, 'release-b'), 'release');
+      expect((await releaser.exit).code, releaser.stderr()).toBe(0);
+
+      // Regression assertion: normal release must not remove the directory
+      // out from under the paused publisher.
+      expect(existsSync(recoveryDir)).toBe(true);
+      expect(listCandidateFiles(lockPath)).toEqual([]);
+
+      // Resume A: candidate creation must succeed in the retained directory
+      // and A must acquire and release the lock normally.
+      writeFileSync(join(preBarrierDir, 'go'), 'go');
+      await waitForCondition(() => existsSync(join(dir, 'a-inside')), 'publisher A to enter after resume');
+      expect(existsSync(recoveryDir)).toBe(true);
+      writeFileSync(join(dir, 'release-a'), 'release');
+      expect((await publisher.exit).code, publisher.stderr()).toBe(0);
+      expect(existsSync(recoveryDir)).toBe(true);
+      expect(existsSync(lockPath)).toBe(false);
+      expect(listCandidateFiles(lockPath)).toEqual([]);
+    } finally {
+      try { mkdirSync(preBarrierDir, { recursive: true }); writeFileSync(join(preBarrierDir, 'go'), 'go'); } catch { /* ignore */ }
+      try { writeFileSync(join(dir, 'release-a'), 'release'); } catch { /* ignore */ }
+      try { writeFileSync(join(dir, 'release-b'), 'release'); } catch { /* ignore */ }
+      for (const c of children) {
+        c.child.kill();
+        await c.exit.catch(() => undefined);
+      }
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 30000);
+});
+
+describe.runIf(process.platform === 'win32')('Windows abandoned-lock recovery election', () => {
+  it('gates deletion behind election and preserves successor ownership', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'dejavu-windows-recovery-'));
+    const spoolPath = join(dir, 'spool.jsonl');
+    const lockPath = `${spoolPath}.lock`;
+    const barrierDir = join(dir, 'barrier');
+    const children: ReturnType<typeof spawnLockScriptChild>[] = [];
+    try {
+      writeFileSync(spoolPath, '', 'utf-8');
+      writeFileSync(lockPath, `${deadPid()}\n`, 'utf-8');
+
+      const raceScript = `
+import { withSpoolLockSync } from ${JSON.stringify(lockModuleUrl)};
+import { appendFileSync, existsSync, unlinkSync, writeFileSync } from 'node:fs';
+const [spoolPath, id, workDir] = process.argv.slice(1);
+const wait = new Int32Array(new SharedArrayBuffer(4));
+withSpoolLockSync(spoolPath, () => {
+  writeFileSync(workDir + '/active-' + id, '1');
+  appendFileSync(workDir + '/events', 'enter:' + id + '\\n');
+  while (!existsSync(workDir + '/release-' + id)) Atomics.wait(wait, 0, 0, 5);
+  appendFileSync(workDir + '/events', 'exit:' + id + '\\n');
+  unlinkSync(workDir + '/active-' + id);
+});
+`;
+      const ids = ['a', 'b'] as const;
+      const pidById = new Map<string, number | undefined>();
+      for (const id of ids) {
+        const c = spawnLockScriptChild(
+          raceScript,
+          [spoolPath, id, dir],
+          { DEJAVU_SPOOL_LOCK_TEST_BARRIER_DIR: barrierDir },
+        );
+        children.push(c);
+        pidById.set(id, c.child.pid);
+      }
+
+      // Both contenders published candidates and paused before election; the
+      // abandoned lock must still be the seeded dead owner's file.
+      await waitForCondition(
+        () => existsSync(barrierDir) && readdirSync(barrierDir).filter((n) => n.startsWith('ready-')).length === 2,
+        'both Windows contenders to reach the recovery barrier',
+      );
+      writeFileSync(join(barrierDir, 'go'), 'go');
+
+      const activeIds = () => readdirSync(dir).filter((n) => n.startsWith('active-')).map((n) => n.slice('active-'.length));
+      await waitForCondition(() => activeIds().length === 1, 'elected contender to enter');
+      const winner = activeIds()[0];
+      // Only the elected process deleted the abandoned lock and created its own.
+      await waitForCondition(
+        () => existsSync(lockPath) && readFileSync(lockPath, 'utf-8') === `${pidById.get(winner)}\n`,
+        'winner lock to be published',
+      );
+
+      const sampleUntil = Date.now() + 400;
+      let maxConcurrent = 1;
+      while (Date.now() < sampleUntil) {
+        maxConcurrent = Math.max(maxConcurrent, activeIds().length);
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      expect(maxConcurrent).toBe(1);
+      expect(readFileSync(join(dir, 'events'), 'utf-8')).toBe(`enter:${winner}\n`);
+
+      writeFileSync(join(dir, `release-${winner}`), 'release');
+      const loser = winner === 'a' ? 'b' : 'a';
+      await waitForCondition(() => activeIds().join() === loser, 'loser to enter after winner release');
+      writeFileSync(join(dir, `release-${loser}`), 'release');
+      for (const c of children) {
+        const result = await c.exit;
+        expect(result.code, c.stderr()).toBe(0);
+      }
+      expect(readFileSync(join(dir, 'events'), 'utf-8')).toBe(
+        `enter:${winner}\nexit:${winner}\nenter:${loser}\nexit:${loser}\n`,
+      );
+      expect(existsSync(lockPath)).toBe(false);
+      expect(listCandidateFiles(lockPath)).toEqual([]);
+
+      // Successor ownership: delayed cleanup with a predecessor's lock
+      // contents must not delete the successor's lock.
+      const holdScript = (insideName: string, releaseName: string) => `
+import { withSpoolLockSync } from ${JSON.stringify(lockModuleUrl)};
+import { existsSync, writeFileSync } from 'node:fs';
+const spoolPath = process.argv[1];
+const workDir = process.argv[2];
+const wait = new Int32Array(new SharedArrayBuffer(4));
+withSpoolLockSync(spoolPath, () => {
+  writeFileSync(workDir + '/${insideName}', 'inside');
+  while (!existsSync(workDir + '/${releaseName}')) Atomics.wait(wait, 0, 0, 5);
+});
+`;
+      const first = spawnLockScriptChild(holdScript('wa-inside', 'release-wa'), [spoolPath, dir]);
+      children.push(first);
+      await waitForCondition(() => existsSync(join(dir, 'wa-inside')), 'Windows predecessor to enter');
+      const tokenA = readFileSync(lockPath, 'utf-8');
+      writeFileSync(join(dir, 'release-wa'), 'release');
+      expect((await first.exit).code, first.stderr()).toBe(0);
+      expect(existsSync(lockPath)).toBe(false);
+
+      const second = spawnLockScriptChild(holdScript('wb-inside', 'release-wb'), [spoolPath, dir]);
+      children.push(second);
+      await waitForCondition(() => existsSync(join(dir, 'wb-inside')), 'Windows successor to enter');
+      const tokenB = readFileSync(lockPath, 'utf-8');
+      expect(tokenB).not.toBe(tokenA);
+      spoolLockTestHooks.releaseLockFile(lockPath, tokenA);
+      expect(readFileSync(lockPath, 'utf-8')).toBe(tokenB);
+      writeFileSync(join(dir, 'release-wb'), 'release');
+      expect((await second.exit).code, second.stderr()).toBe(0);
+      expect(existsSync(lockPath)).toBe(false);
+      expect(listCandidateFiles(lockPath)).toEqual([]);
+    } finally {
+      try { mkdirSync(barrierDir, { recursive: true }); writeFileSync(join(barrierDir, 'go'), 'go'); } catch { /* ignore */ }
+      for (const name of ['release-a', 'release-b', 'release-wa', 'release-wb']) {
+        try { writeFileSync(join(dir, name), 'release'); } catch { /* ignore */ }
+      }
+      for (const c of children) {
+        c.child.kill();
+        await c.exit.catch(() => undefined);
+      }
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 60000);
 });
