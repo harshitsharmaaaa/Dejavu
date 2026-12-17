@@ -47,6 +47,7 @@ describe('CLI command surface validation', () => {
       'sync',
       'export',
       'purge',
+      'background',
     ];
 
     for (const expected of expectedCommands) {

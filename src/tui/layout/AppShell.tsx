@@ -52,7 +52,7 @@ export function AppShell({
     overlayNode = (
       <ConfirmOverlay
         message={'Confirm: ' + action}
-        detail="This writes the local pause state used by the PowerShell integration. No data is deleted."
+        detail={`This writes the local pause state used by the ${data.diagnostics.shellLabel} integration. No data is deleted.`}
         width={contentWidth}
         height={contentHeight}
       />

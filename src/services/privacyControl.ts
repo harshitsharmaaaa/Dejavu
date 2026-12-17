@@ -12,7 +12,8 @@ import type { Store } from '../core/db/store.js';
 import { loadConfig, saveConfig, type AppConfig } from '../core/config/config.js';
 import { containsSuspectedSecret, redactSecrets } from '../core/secrets/redaction.js';
 import { detectEnvironment, type DetectedEnvironment } from '../core/env/detect.js';
-import { getShellPaths, getShellStatus, type ShellStatus } from '../shell/powershell.js';
+import { getPlatformAdapter } from '../platform/index.js';
+import type { ShellStatus } from '../shell/powershell.js';
 import { withSpoolLockSync } from '../shell/spoolLock.js';
 import { getConfigPath } from '../core/paths/paths.js';
 import type { ProjectMatch } from './projects.js';
@@ -30,7 +31,7 @@ export function normalizeExclusionPattern(pattern: string): string | null {
 export function addExclusion(pattern: string, store: Store, configPath?: string): { ok: boolean; message: string; exclusions: string[] } {
   const config = loadConfig(configPath);
   const normalized = normalizeExclusionPattern(pattern);
-  if (!normalized) return { ok: false, message: 'Invalid exclusion pattern. Use a directory name or a specific Windows path.', exclusions: config.exclusions };
+  if (!normalized) return { ok: false, message: 'Invalid exclusion pattern. Use a directory name or a specific path.', exclusions: config.exclusions };
   if (config.exclusions.some((item) => normalizeExclusionPattern(item) === normalized)) {
     scrubSpoolForConfig(config, store);
     return { ok: true, message: `Exclusion already present: ${normalized}`, exclusions: config.exclusions };
@@ -122,7 +123,7 @@ export function isSuppressed(store: Store, path: string | null | undefined, excl
  * pre-write hook check and the ingestion guard.
  */
 export function scrubSpoolForConfig(config: AppConfig, store: Store): number {
-  const spool = getShellPaths().logPath;
+  const spool = getPlatformAdapter().shellPaths.logPath;
   if (!existsSync(spool)) return 0;
   return withSpoolLockSync(spool, () => {
     if (!existsSync(spool)) return 0;
@@ -249,7 +250,16 @@ export interface PrivacyPreview {
   retention: AppConfig['retention'];
   exclusions: string[];
   optOutCount: number;
-  collectors: { git: boolean; githubCli: boolean; githubAuthenticated: boolean; powershell: boolean; shellModule: boolean; fileMonitoring: boolean };
+  collectors: {
+    git: boolean;
+    githubCli: boolean;
+    githubAuthenticated: boolean;
+    powershell: boolean;
+    shellModule: boolean;
+    fileMonitoring: boolean;
+    shellIntegration?: boolean;
+    shellLabel?: string;
+  };
   counts: Record<string, number>;
   notes: string[];
 }
@@ -259,8 +269,13 @@ export function buildPrivacyPreview(
   config: AppConfig = loadConfig(),
   dependencies: { environment?: DetectedEnvironment; shellStatus?: ShellStatus } = {},
 ): PrivacyPreview {
+  const adapter = getPlatformAdapter();
   const env = dependencies.environment ?? detectEnvironment();
-  const shell = dependencies.shellStatus ?? getShellStatus();
+  const shell = dependencies.shellStatus ?? adapter.shellIntegration.getStatus();
+  const windowsShell = env.powershell?.pwshAvailable || env.powershell?.powershell5Available || false;
+  const shellAvailable = adapter.capabilities.family === 'windows'
+    ? windowsShell
+    : (env.shells && env.shells.length > 0 ? env.shells.some((item) => item.available) : adapter.shellIntegration.isAvailable());
   const count = (table: Parameters<Store['count']>[0]): number => {
     try { return context.store.count(table); } catch { return 0; }
   };
@@ -297,9 +312,11 @@ export function buildPrivacyPreview(
       git: env.gitAvailable,
       githubCli: env.ghAvailable,
       githubAuthenticated: env.ghAuthenticated,
-      powershell: env.powershell.pwshAvailable || env.powershell.powershell5Available,
+      powershell: windowsShell,
       shellModule: shell.moduleExists,
       fileMonitoring: config.tracking.fileMonitoring,
+      shellIntegration: Boolean(shellAvailable),
+      shellLabel: adapter.capabilities.shellLabel,
     },
     counts: {
       projects: count('projects'), repositories: count('repositories'), commits: count('commits'),
@@ -322,7 +339,11 @@ export function formatPrivacyPreview(preview: PrivacyPreview): string {
   for (const item of preview.neverCollected) lines.push(`  - ${item}`);
   lines.push('', 'COLLECTOR AVAILABILITY');
   lines.push(`  Git: ${preview.collectors.git} · GitHub CLI: ${preview.collectors.githubCli} · authenticated: ${preview.collectors.githubAuthenticated}`);
-  lines.push(`  PowerShell: ${preview.collectors.powershell} · module installed: ${preview.collectors.shellModule} · file monitoring: ${preview.collectors.fileMonitoring}`);
+  if (preview.collectors.shellLabel && preview.collectors.shellLabel !== 'PowerShell') {
+    lines.push(`  ${preview.collectors.shellLabel}: ${preview.collectors.shellIntegration ?? preview.collectors.powershell} · hooks installed: ${preview.collectors.shellModule} · file monitoring: ${preview.collectors.fileMonitoring}`);
+  } else {
+    lines.push(`  PowerShell: ${preview.collectors.powershell} · module installed: ${preview.collectors.shellModule} · file monitoring: ${preview.collectors.fileMonitoring}`);
+  }
   lines.push('', 'RETENTION');
   for (const [key, value] of Object.entries(preview.retention)) lines.push(`  ${key}: ${value === null ? 'forever' : value + ' days'}`);
   lines.push('', `EXCLUSIONS (${preview.exclusions.length}): ${preview.exclusions.join(', ') || 'none'}`);

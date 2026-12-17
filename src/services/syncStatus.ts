@@ -6,6 +6,7 @@
 import type { ServiceContext } from './context.js';
 import { classifyFreshness } from './time.js';
 import { detectEnvironment, type DetectedEnvironment } from '../core/env/detect.js';
+import { getPlatformAdapter } from '../platform/index.js';
 import { redactSecrets } from '../core/secrets/redaction.js';
 
 export interface SyncSourceStatus {
@@ -69,8 +70,14 @@ export function buildSyncStatus(context: ServiceContext, options: SyncStatusOpti
   if (!env.gitAvailable) unavailableSources.push('git executable');
   if (!env.ghAvailable) unavailableSources.push('GitHub CLI');
   else if (!env.ghAuthenticated) unavailableSources.push('GitHub authentication');
-  const powershellAvailable = env.powershell.pwshAvailable || env.powershell.powershell5Available;
-  if (!powershellAvailable) unavailableSources.push('PowerShell tracking');
+  const adapter = getPlatformAdapter();
+  const windowsPowerShell = Boolean(env.powershell?.pwshAvailable || env.powershell?.powershell5Available);
+  const shellAvailable = env.shells && env.shells.length > 0
+    ? env.shells.some((item) => item.available)
+    : windowsPowerShell;
+  if (!shellAvailable) {
+    unavailableSources.push(adapter.capabilities.family === 'windows' ? 'PowerShell tracking' : `${adapter.capabilities.shellLabel} tracking`);
+  }
 
   const retryInfo: string[] = [];
   const pendingWork: string[] = [];
@@ -100,7 +107,9 @@ export function buildSyncStatus(context: ServiceContext, options: SyncStatusOpti
       githubCli: env.ghAvailable,
       authenticated: env.ghAuthenticated,
       git: env.gitAvailable,
-      powershell: powershellAvailable,
+      // Legacy field name preserved for API compatibility; on macOS this
+      // reflects native Zsh/Bash/Fish shell availability.
+      powershell: shellAvailable,
     },
     retryInfo,
     pendingWork,
@@ -126,7 +135,11 @@ export function formatSyncStatus(report: SyncStatusReport): string {
     if (source.message) lines.push(`    ${source.message}`);
   }
   lines.push('', 'AUTHENTICATION / COLLECTORS');
-  lines.push(`  Git: ${report.authentication.git} · GitHub CLI: ${report.authentication.githubCli} · authenticated: ${report.authentication.authenticated} · PowerShell: ${report.authentication.powershell}`);
+  const adapter = getPlatformAdapter();
+  const shellLine = adapter.capabilities.family === 'windows'
+    ? `PowerShell: ${report.authentication.powershell}`
+    : `${adapter.capabilities.shellLabel}: ${report.authentication.powershell}`;
+  lines.push(`  Git: ${report.authentication.git} · GitHub CLI: ${report.authentication.githubCli} · authenticated: ${report.authentication.authenticated} · ${shellLine}`);
   if (report.unavailableSources.length > 0) lines.push(`  Unavailable: ${report.unavailableSources.join(', ')}`);
   if (report.retryInfo.length > 0) {
     lines.push('', 'RETRY / RATE LIMIT');

@@ -3,7 +3,7 @@
 import type { ServiceContext } from './context.js';
 import { loadConfig, CONFIG_ALLOW_LIST, type AppConfig } from '../core/config/config.js';
 import { getConfigPath, getDatabasePath, getLogPath } from '../core/paths/paths.js';
-import { getShellPaths, getShellStatus } from '../shell/powershell.js';
+import { getPlatformAdapter } from '../platform/index.js';
 import { detectEnvironment, type DetectedEnvironment } from '../core/env/detect.js';
 import type { ShellStatus } from '../shell/powershell.js';
 
@@ -30,14 +30,15 @@ export function buildPrivacyAudit(
 ): PrivacyAudit {
   // Injectable so tests can assert privacy declarations without spawning
   // shell/Git/GitHub probes.
-  const shellStatus = dependencies.shellStatus ?? getShellStatus();
+  const adapter = getPlatformAdapter();
+  const shellStatus = dependencies.shellStatus ?? adapter.shellIntegration.getStatus();
   const env = dependencies.environment ?? detectEnvironment();
   const syncMeta = context.store.getSyncMetadata('github_last_sync');
   return {
     generatedAt: context.now.toISOString(),
     storage: {
       database: getDatabasePath(), config: getConfigPath(), log: getLogPath(),
-      shellSpool: getShellPaths().logPath, localOnly: true,
+      shellSpool: adapter.shellPaths.logPath, localOnly: true,
     },
     collected: [
       'Terminal command text (redacted) and working directory',
@@ -109,7 +110,7 @@ export function formatPrivacyAudit(audit: PrivacyAudit): string {
   lines.push('');
   lines.push('TRACKING');
   lines.push(`  Enabled: ${audit.tracking.enabled} · Paused: ${audit.tracking.paused} · Shell integration: ${audit.tracking.shellIntegration} · File monitoring: ${audit.tracking.fileMonitoring} · Redaction: ${audit.tracking.commandRedaction}`);
-  lines.push(`  Profiles patched: ${audit.shellIntegration.enabledProfiles} · Module installed: ${audit.shellIntegration.installed} · Reversible: ${audit.shellIntegration.reversible}`);
+  lines.push(`  Profiles patched: ${audit.shellIntegration.enabledProfiles} · Integration files installed: ${audit.shellIntegration.installed} · Reversible: ${audit.shellIntegration.reversible}`);
   lines.push('');
   lines.push('EXCLUSIONS');
   lines.push('  ' + (audit.exclusions.join(', ') || 'none'));

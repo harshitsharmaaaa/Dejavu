@@ -1,14 +1,23 @@
 /**
- * Windows-only platform contract.
+ * Cross-platform contract.
  *
- * DEJAVU is deliberately a Windows application. Unsupported platforms must
- * fail before any onboarding, database or profile work begins.
+ * DEJAVU supports Windows (x64) and macOS (Apple Silicon arm64 + Intel x64).
+ * Unsupported platforms and architectures must fail before onboarding,
+ * database or profile work begins.
  */
 
-export const SUPPORTED_PLATFORM = 'win32' as const;
-export const SUPPORTED_ARCHITECTURES = ['x64'] as const;
+export const SUPPORTED_PLATFORMS = ['win32', 'darwin'] as const;
+export type SupportedPlatform = (typeof SUPPORTED_PLATFORMS)[number];
 
-export type SupportedArchitecture = (typeof SUPPORTED_ARCHITECTURES)[number];
+export const SUPPORTED_ARCHITECTURES: Record<SupportedPlatform, readonly string[]> = {
+  win32: ['x64'],
+  darwin: ['arm64', 'x64'],
+};
+
+/** Legacy export retained for existing imports. */
+export const SUPPORTED_PLATFORM = 'win32' as const;
+
+export type SupportedArchitecture = 'x64' | 'arm64';
 
 export interface PlatformGuardResult {
   supported: boolean;
@@ -17,25 +26,30 @@ export interface PlatformGuardResult {
   reason?: string;
 }
 
+export function isSupportedPlatform(platform: string): platform is SupportedPlatform {
+  return (SUPPORTED_PLATFORMS as readonly string[]).includes(platform);
+}
+
 export function checkPlatform(
   platform: string = process.platform,
   architecture: string = process.arch,
 ): PlatformGuardResult {
-  if (platform !== SUPPORTED_PLATFORM) {
+  if (!isSupportedPlatform(platform)) {
     return {
       supported: false,
       platform,
       architecture,
-      reason: `DEJAVU is a Windows-only application. Detected platform: ${platform}.`,
+      reason: `DEJAVU supports Windows x64 and macOS (arm64/x64). Detected platform: ${platform} ${architecture}.`,
     };
   }
-  // Windows on ARM64 is not tested or claimed; npm also restricts `cpu` to x64.
-  if (!(SUPPORTED_ARCHITECTURES as readonly string[]).includes(architecture)) {
+  const architectures = SUPPORTED_ARCHITECTURES[platform];
+  if (!architectures.includes(architecture)) {
+    const supported = platform === 'win32' ? 'Windows x64' : 'macOS arm64/x64';
     return {
       supported: false,
       platform,
       architecture,
-      reason: `This release supports Windows x64 only. Detected architecture: ${architecture}.`,
+      reason: `This release supports ${supported}. Detected: ${platform} ${architecture}.`,
     };
   }
   return { supported: true, platform, architecture };
@@ -48,7 +62,7 @@ export function assertSupportedPlatform(
   const result = checkPlatform(platform, architecture);
   if (!result.supported) {
     throw new Error(
-      `${result.reason} Install DEJAVU on Windows 10/11 (x64). No Linux, macOS, Bash, Zsh or ARM support is provided.`,
+      `${result.reason} Install DEJAVU on Windows 10/11 (x64) or macOS (Apple Silicon or Intel). Linux is not supported.`,
     );
   }
 }

@@ -7,6 +7,8 @@ export interface RawCommandEvent {
   source: 'historical' | 'prospective';
   /** Inferred timestamps (for example PSReadLine file mtime) are labelled. */
   timestampKind?: 'observed' | 'inferred';
+  /** Optional shell name (zsh, bash, fish, powershell, pwsh). */
+  shell?: string;
 }
 
 export interface SessionContext {

@@ -2,7 +2,7 @@ import { existsSync, openSync, readSync, closeSync, statSync } from 'fs';
 import { createHash } from 'crypto';
 import { Store } from '../core/db/store.js';
 import { redactSecrets } from '../core/secrets/redaction.js';
-import { getShellPaths } from '../shell/powershell.js';
+import { getPlatformAdapter } from '../platform/index.js';
 import { withSpoolLockSync } from '../shell/spoolLock.js';
 import { isSuppressed } from '../services/privacyControl.js';
 
@@ -32,10 +32,14 @@ function hashString(val: string): string {
 }
 
 export class JsonlEventIngestion {
-  constructor(private readonly checkpointSource = 'powershell_jsonl') {}
+  private readonly checkpointSource: string;
+
+  constructor(checkpointSource?: string) {
+    this.checkpointSource = checkpointSource ?? getPlatformAdapter().shellPaths.checkpointSource;
+  }
 
   ingest(store: Store, overridePath?: string): IngestResult {
-    const filePath = overridePath || getShellPaths().logPath;
+    const filePath = overridePath || getPlatformAdapter().shellPaths.logPath;
     const result: IngestResult = {
       filePath,
       bytesRead: 0,
@@ -130,7 +134,8 @@ export class JsonlEventIngestion {
 
         switch (record.kind) {
           case 'session_start': {
-            store.upsertSession(session, record.shell || 'powershell', at);
+            const defaultShell = getPlatformAdapter().capabilities.family === 'windows' ? 'powershell' : 'unknown';
+            store.upsertSession(session, record.shell || defaultShell, at);
             result.sessionsIngested++;
             break;
           }
@@ -148,6 +153,7 @@ export class JsonlEventIngestion {
                 exitStatus: null,
                 sessionId: session,
                 source: 'prospective',
+                shell: record.shell,
               }, cmdId);
 
               const project = record.cwd ? store.findProjectForPath(record.cwd) : null;

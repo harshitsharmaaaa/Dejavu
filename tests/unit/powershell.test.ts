@@ -65,7 +65,7 @@ describe('PowerShell Integration Module', () => {
     expect(code).toContain('& script:DejavuAppend $djEntry "prompt_at" $djCwd');
   });
 
-  it('refreshes exclusions after acquiring the spool lock', () => {
+  it.runIf(process.platform === 'win32')('refreshes exclusions after acquiring the spool lock', () => {
     const logPath = join(tempDir, 'proj[v1]', 'foo$bar', 'captured.jsonl');
     const configPath = join(tempDir, 'proj[v1]', 'foo$bar', 'config.json');
     const modulePath = join(tempDir, 'proj[v1]', 'foo$bar', 'DejavuShell.psm1');

@@ -40,7 +40,7 @@ export function Settings({ data, layout }: { data: DashboardSnapshot; layout: La
         <Panel title="Tracking" width={panelWidth} height={panelHeight} tone="primary">
           <Row label="Continuous tracking" value={data.tracking.isEnabled ? 'ENABLED' : 'DISABLED'} tone={trackingTone} />
           <Row label="Current state" value={data.tracking.isPaused ? 'PAUSED' : 'ACTIVE'} tone={data.tracking.isPaused ? 'warning' : 'success'} />
-          <Row label="PowerShell module" value={data.tracking.isEnabled ? 'installed' : 'not installed'} />
+          <Row label={`${data.diagnostics.shellLabel} integration`} value={data.diagnostics.shellIntegration.hooksInstalled ? 'installed' : 'not installed'} />
           <Row label="Toggle" value="Press P, then confirm" tone="primary" />
         </Panel>
 

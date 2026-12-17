@@ -63,7 +63,7 @@ export function Sessions({
       <Box marginTop={1}>
         <Panel title="Session registry" width={inner} height={panelHeight}>
           {sessions.length === 0 ? (
-            <EmptyState text="No sessions recorded" hint="Enable PowerShell tracking with `dejavu shell enable`." width={inner - 4} />
+            <EmptyState text="No sessions recorded" hint={`Enable ${data.diagnostics.shellLabel} tracking with \`dejavu shell enable\`.`} width={inner - 4} />
           ) : (
             <DataTable columns={columns} rows={rows} width={inner - 4} selectedIndex={cursor} rowOffset={start} />
           )}

@@ -1,6 +1,46 @@
 # Changelog
 
-All notable changes are documented here. v0.3 was the Developer Intelligence Upgrade; v0.4 is the Context Intelligence Upgrade.
+All notable changes are documented here. v0.3 was the Developer Intelligence Upgrade; v0.4 is the Context Intelligence Upgrade; v0.5 adds native macOS support.
+
+## 0.5.0
+
+### Added
+- Native macOS support for Apple Silicon (arm64) and Intel (x64) with platform detection and early rejection of unsupported platforms (Linux, Windows ARM64).
+- Platform adapter abstraction (`src/platform/`) exposing capabilities, shell integration, spool paths/checkpoint source, native history collectors, default scan roots and optional background service management. Windows behavior is delegated to the existing PowerShell implementation.
+- Native macOS shell history import:
+  - Zsh `$HISTFILE`/`$ZDOTDIR/.zsh_history`/`~/.zsh_history`, including extended `: <epoch>:<elapsed>;command` timestamps, multiline entries and plain-history inferred timestamps.
+  - Bash `$HISTFILE`/`~/.bash_history`, including `#<epoch>` timestamps when present and backslash multiline continuations.
+  - Fish `$XDG_DATA_HOME/fish/fish_history`/`~/.local/share/fish/fish_history` with `- cmd:`/`when:` blocks.
+  - Parsing is pure text (imported commands are never executed), redacts secrets before persistence, deduplicates, never fabricates cwd/exit status, and labels timestamps `observed` only when the history format recorded them.
+- Opt-in macOS shell hooks for Zsh, Bash and Fish (`dejavu shell enable|disable|pause|resume|status|ingest`): generated Node helper and hook scripts under `<dataDir>/shell/hooks/`, marker-guarded rc snippets (`# >>> DEJAVU:START >>>` / `# >>> DEJAVU:END <<<`) with no extra blank lines, byte-exact restore for newline-terminated rc files (a non-newline-terminated profile gains its minimal separating trailing newline; a profile created from scratch remains as an empty file), one-time `.dejavu-backup`, idempotent enable and clean removal. `disable` removes marker blocks and generated helper/hook files (and the hooks directory when empty; backups remain); the helper fails closed unless `tracking.enabled === true`, `tracking.paused !== true`, `tracking.shellIntegration !== false` and the pause file is absent, so already-loaded shells stop writing immediately after disable. The helper redacts secrets at capture time, honors exclusions/project opt-outs and pause state, and writes the existing JSONL spool schema with ingress checkpoint source `macos_shell_jsonl`. Bash hooks attribute command events to the pre-command working directory and preserve exit status (timestamps are completion-time `observed`; HISTCONTROL duplicate/ignored-space entries may be missed or delayed).
+- Optional macOS LaunchAgent (`dejavu background enable|disable|status`) using label `dev.dejavu.sync` and `~/Library/LaunchAgents/dev.dejavu.sync.plist`, loaded as the logged-in user via `launchctl gui/<uid>` without `sudo`. The plist forwards only the `PATH` captured from the process running `background enable` (not necessarily a login-shell `PATH`; no other environment variables/secrets) and XML-escapes all values. Scheduled runs execute `sync --all --scheduled` and honor `github.autoSync=false` before GitHub discovery (explicit `sync --github` still runs). `enable` verifies `launchctl bootstrap` and loaded state and reports failure with a non-zero exit if loading fails; `disable` verifies launchd no longer reports the job loaded (including stray loads without a plist). Never installed by `init` and disabled by default.
+- Platform-aware diagnostics and TUI snapshot fields for OS/architecture, active/detected shells, shell integration, collector health (hooks, spool, checkpoint source), GitHub connection/last sync, permission model and background service state.
+- macOS default data directory `~/Library/Application Support/dejavu`; `APPDATA` remains an explicit override on every platform.
+- macOS default scan roots (existing directories such as `~/Developer`, `~/Development`, `~/Projects`, `~/code`, `~/src`, `~/repos`, `~/workspace`, `~/Desktop`, `~/Documents`).
+
+### Improved
+- `dejavu init`, `status`, `shell`, `purge`, `sync`, `privacy`, diagnostics and TUI copy are platform-aware while Windows wording/behavior is preserved on Windows.
+- POSIX spool locking publishes complete lock contents atomically via a private temp file and hard link, and serializes stale-lock reclamation with a short-lived recovery mutex that re-checks staleness before unlinking (malformed/empty locks get a 2-second grace). Windows keeps the existing `open('wx')` lock and PowerShell file-share recovery probe.
+- Session `shell` values are derived from event/record shell instead of hard-coded `powershell`, so macOS sessions record `zsh`, `bash` or `fish`.
+- CLI/TUI no longer require PowerShell on macOS; environment detection only probes PowerShell on Windows and detects macOS terminal applications and shells instead. `gh auth status` is trusted only on exit 0 and parsed without the false-positive substring match on "not logged into", so unauthenticated hosts are never reported as `@null`; `status`/`shell status` report integration as disabled rather than active when hooks are off.
+- Unsupported-platform guard runs before dynamically importing the CLI graph, so Linux/Windows ARM64 hosts fail before native modules, profiles, database or data directories are touched.
+
+### Compatibility and distribution
+- `package.json` now declares `os: ["win32", "darwin"]`, `cpu: ["x64", "arm64"]`, version `0.5.0`, and updated description/keywords. Package name `dejavu-terminal`, bin `dejavu`, repository identity and website references are unchanged. npm `os`/`cpu` are independent allowlists, so npm metadata cannot exclude only `win32/arm64` while allowing `win32/x64`; Linux is rejected by npm, while Windows ARM64 may install and is then rejected by the CLI's early runtime guard before any data/profile work.
+- No schema or migration changes: schema version remains 4. Existing Windows databases, migrations, FTS5 tables, WAL mode, checkpoint source `powershell_jsonl`, PowerShell module/profile markers and PSReadLine import behavior are unchanged.
+- No new runtime dependencies and no install scripts; `better-sqlite3` continues to use bundled N-API prebuilds for Windows x64, macOS arm64 and macOS x64.
+- CI adds macOS arm64 (`macos-15`) and Intel (`macos-15-intel`) jobs on Node 22/24 alongside the existing Windows job, plus macOS arm64 packaging/E2E steps on the already-acquired macOS arm64 Node 22 test job (avoiding a separate arm64 runner acquisition that timed out under hosted-runner capacity constraints during the v0.5.0 audit) and a macOS Intel packaging/E2E job (clean-prefix tarball install, native SQLite check and installed CLI/Git/backup/restore flow). Windows packaging/E2E is preserved.
+- No release tag or npm publication was created by this branch.
+
+### Privacy and security
+- No terminal output, file contents, credentials, telemetry, AI API calls or imported-command execution were added.
+- macOS hooks enforce secret redaction, exclusion/opt-out suppression and pause state before spool writes; ingestion redacts again before SQLite persistence.
+- No macOS-specific permission (Full Disk Access, Accessibility, Automation) or root/sudo access is required; the LaunchAgent is opt-in and user-level.
+
+### Tests
+- Added macOS unit/integration coverage for history parsers/collectors (redaction, dedupe, timestamps, malformed/CRLF/multiline edge cases, large duplicated input, missing files), hook generation/rc patching/exact round-trip removal/idempotency, clean removal of generated files, fail-closed helper behavior when disabled/config-missing, hook helper capture-time redaction/exclusions/pause, interactive Bash pre-command cwd and zsh end-to-end hook execution, LaunchAgent plist generation/PATH-only XML escaping/status/enable/disable/failure paths with injected runner, platform paths and capabilities, macOS environment/diagnostics, init history import idempotency, POSIX spool lock stale recovery plus multi-process contention/atomic publication, env GitHub auth parsing without `@null`, TUI diagnostics rendering and CLI `background` registration.
+- Updated/platform-guarded existing Windows-specific tests (`platform`, `powershell`, `history-import-ids`) while keeping them active on Windows.
+- Local validation limitations: Windows x64 and macOS Intel execution is covered by CI matrices rather than local hardware; Fish was unavailable locally so its hook script is parser/unit-tested and runner syntax-checked when `fish` exists; real `launchctl` lifecycle was validated manually on macOS arm64 while CI uses injected-runner tests.
 
 ## 0.4.0
 

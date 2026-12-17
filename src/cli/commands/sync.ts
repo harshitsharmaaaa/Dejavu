@@ -1,4 +1,4 @@
-import { Command } from 'commander';
+import { Command, Option } from 'commander';
 import { withStore } from './storeHelper.js';
 import { withServices } from '../../services/context.js';
 import { buildSyncStatus, formatSyncStatus } from '../../services/syncStatus.js';
@@ -19,6 +19,8 @@ export interface SyncOptions {
   ingest?: boolean;
   all?: boolean;
   status?: boolean;
+  /** Internal: run initiated by the LaunchAgent schedule rather than a user shell. */
+  scheduled?: boolean;
 }
 
 export function registerSyncCommand(program: Command): void {
@@ -27,9 +29,10 @@ export function registerSyncCommand(program: Command): void {
     .description('Synchronize data across Git, GitHub, and terminal spools.')
     .option('--github', 'Synchronize GitHub pull requests, reviews, and CI checks.')
     .option('--git', 'Re-index local Git repositories for new branches and commits.')
-    .option('--ingest', 'Ingest pending PowerShell terminal events from spool.')
+    .option('--ingest', 'Ingest pending terminal events from the shell spool.')
     .option('--all', 'Run full synchronization across all sources (default).')
     .option('--status', 'Show synchronization health without running a synchronization.')
+    .addOption(new Option('--scheduled', 'Internal: scheduled background run (honours github.autoSync).').hideHelp())
     .action(async (options: SyncOptions) => {
       if (options.status) {
         await withServices(async (context) => {
@@ -40,13 +43,21 @@ export function registerSyncCommand(program: Command): void {
       const syncAll = options.all || (!options.github && !options.git && !options.ingest);
       const doIngest = syncAll || options.ingest;
       const doGit = syncAll || options.git;
-      const doGithub = syncAll || options.github;
+      // Scheduled (LaunchAgent) authority must honor the saved autoSync
+      // preference before remote GitHub discovery. An explicit user request
+      // (`sync --github`, or manual `sync`) keeps its existing behaviour.
+      const githubRequested = syncAll || options.github;
+      const autoSyncAllowed = !options.scheduled || loadConfig().github.autoSync !== false;
+      const doGithub = githubRequested && autoSyncAllowed;
+      if (githubRequested && !doGithub) {
+        console.log('\nGitHub synchronization skipped by scheduled-run control (github.autoSync=false).');
+      }
 
       console.log('Synchronizing DEJAVU intelligence...\n');
 
       let gitRepositoriesWithErrors = 0;
       await withStore(async (store) => {
-        // 1. Ingest PowerShell events
+        // 1. Ingest pending shell spool events
         if (doIngest) {
           console.log('[1] Ingesting terminal events from spool...');
           const ingestion = new JsonlEventIngestion();

@@ -7,11 +7,20 @@ on:
 
 jobs:
   build-and-test:
-    runs-on: windows-latest
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
+        os: [windows-latest, macos-15, macos-15-intel]
         node-version: ['22', '24']
+        include:
+          - os: windows-latest
+            platform: windows-x64
+          - os: macos-15
+            platform: macos-arm64
+          - os: macos-15-intel
+            platform: macos-x64
+    name: test (${{ matrix.platform }}, Node ${{ matrix.node-version }})
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -28,6 +37,94 @@ jobs:
         run: npm run build
       - name: Unit and integration tests
         run: npm test
+
+      # Run macOS arm64 packaging inside the already-acquired arm64 test
+      # runner. A separate arm64 package job repeatedly timed out waiting for
+      # a hosted macos-15 runner during the v0.5.0 audit.
+      - name: Pack the macOS arm64 npm artifact
+        if: matrix.os == 'macos-15' && matrix.node-version == '22'
+        shell: bash
+        run: |
+          set -euo pipefail
+          tarball="$(npm pack | tail -n 1)"
+          test -f "$tarball"
+          echo "DEJAVU_TARBALL=$tarball" >> "$GITHUB_ENV"
+      - name: Upload macOS arm64 package artifact
+        if: matrix.os == 'macos-15' && matrix.node-version == '22'
+        uses: actions/upload-artifact@v4
+        with:
+          name: dejavu-terminal-npm-package-macos-arm64
+          path: ${{ env.DEJAVU_TARBALL }}
+      - name: Install macOS arm64 tarball into a fresh prefix with a fresh npm cache
+        if: matrix.os == 'macos-15' && matrix.node-version == '22'
+        shell: bash
+        run: |
+          set -euo pipefail
+          prefix="$RUNNER_TEMP/dejavu-install"
+          cache="$RUNNER_TEMP/dejavu-npm-cache"
+          mkdir -p "$prefix" "$cache"
+          npm install --prefix "$prefix" --cache "$cache" "$DEJAVU_TARBALL"
+          echo "DEJAVU_PREFIX=$prefix" >> "$GITHUB_ENV"
+      - name: Verify no development-only files are required (macOS arm64)
+        if: matrix.os == 'macos-15' && matrix.node-version == '22'
+        shell: bash
+        run: |
+          set -euo pipefail
+          app="$DEJAVU_PREFIX/node_modules/dejavu-terminal"
+          test ! -d "$app/src"
+          if find "$app" -name '*.ts' -print -quit | grep -q .; then
+            echo 'Published package contains TypeScript sources' >&2
+            exit 1
+          fi
+          test ! -d "$DEJAVU_PREFIX/node_modules/typescript"
+          test ! -d "$DEJAVU_PREFIX/node_modules/vitest"
+      - name: Native SQLite validation (macOS arm64)
+        if: matrix.os == 'macos-15' && matrix.node-version == '22'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$DEJAVU_PREFIX"
+          node -e "const D=require('better-sqlite3');const db=new D(':memory:');const v=db.prepare('select sqlite_version() v').get().v;db.exec('create table t(a text)');db.prepare('insert into t values (?)').run('ok');if(db.prepare('select a from t').get().a!=='ok')process.exit(1);console.log('native sqlite ok',v);db.close()"
+      - name: Run installed CLI, initialize isolated database and run Git E2E (macOS arm64)
+        if: matrix.os == 'macos-15' && matrix.node-version == '22'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cli="$DEJAVU_PREFIX/node_modules/dejavu-terminal/dist/index.js"
+          data="$RUNNER_TEMP/dejavu-appdata"
+          repo="$RUNNER_TEMP/dejavu-e2e-repo"
+          export APPDATA="$data"
+          mkdir -p "$data" "$repo"
+          node "$cli" --version
+          node "$cli" --help
+          node "$cli" doctor
+
+          git -C "$repo" init -q
+          git -C "$repo" config user.email ci@example.invalid
+          git -C "$repo" config user.name 'CI Audit'
+          printf 'alpha\n' > "$repo/alpha.txt"
+          git -C "$repo" add alpha.txt
+          git -C "$repo" commit -q -m 'feat: initial commit'
+
+          node "$cli" init --non-interactive --scan-root "$repo" --skip-github --skip-shell --skip-history
+          node "$cli" briefing
+          node "$cli" recall
+          node "$cli" projects
+          node "$cli" contributions
+          node "$cli" sessions
+          node "$cli" timeline
+          node "$cli" search initial
+          node "$cli" status
+          node "$cli" background status
+          node "$cli" db stats
+          node "$cli" db integrity
+
+          backup="$RUNNER_TEMP/dejavu-backup.db"
+          node "$cli" backup --output "$backup"
+          test -f "$backup"
+          node "$cli" restore "$backup" --yes
+          node "$cli" db integrity
+          node "$cli" search initial | grep -q 'RESULTS'
 
   release-artifact:
     runs-on: windows-latest
@@ -102,7 +199,7 @@ jobs:
           node $cli contributions
           node $cli sessions
           node $cli timeline
-          node $cli search alpha
+          node $cli search initial
           node $cli status
           node $cli db stats
           node $cli db integrity
@@ -112,4 +209,101 @@ jobs:
           if (-not (Test-Path $backup)) { throw 'backup was not created' }
           node $cli restore $backup --yes
           node $cli db integrity
-          if (-not ((node $cli search alpha | Out-String) -match 'RESULTS')) { throw 'search after restore returned no results' }
+          if (-not ((node $cli search initial | Out-String) -match 'RESULTS')) { throw 'search after restore returned no results' }
+
+  release-artifact-macos:
+    runs-on: ${{ matrix.os }}
+    needs: build-and-test
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15-intel]
+        include:
+          - os: macos-15-intel
+            platform: macos-x64
+    name: package (${{ matrix.platform }})
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - run: npm run build
+
+      - name: Pack the actual npm artifact
+        run: |
+          set -euo pipefail
+          tarball="$(npm pack | tail -n 1)"
+          test -f "$tarball"
+          echo "DEJAVU_TARBALL=$tarball" >> "$GITHUB_ENV"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dejavu-terminal-npm-package-${{ matrix.platform }}
+          path: ${{ env.DEJAVU_TARBALL }}
+
+      - name: Install tarball into a fresh prefix with a fresh npm cache
+        run: |
+          set -euo pipefail
+          prefix="$RUNNER_TEMP/dejavu-install"
+          cache="$RUNNER_TEMP/dejavu-npm-cache"
+          mkdir -p "$prefix" "$cache"
+          npm install --prefix "$prefix" --cache "$cache" "$DEJAVU_TARBALL"
+          echo "DEJAVU_PREFIX=$prefix" >> "$GITHUB_ENV"
+
+      - name: Verify no development-only files are required
+        run: |
+          set -euo pipefail
+          app="$DEJAVU_PREFIX/node_modules/dejavu-terminal"
+          test ! -d "$app/src"
+          if find "$app" -name '*.ts' -print -quit | grep -q .; then
+            echo 'Published package contains TypeScript sources' >&2
+            exit 1
+          fi
+          test ! -d "$DEJAVU_PREFIX/node_modules/typescript"
+          test ! -d "$DEJAVU_PREFIX/node_modules/vitest"
+
+      - name: Native SQLite validation (construct a real database)
+        run: |
+          set -euo pipefail
+          cd "$DEJAVU_PREFIX"
+          node -e "const D=require('better-sqlite3');const db=new D(':memory:');const v=db.prepare('select sqlite_version() v').get().v;db.exec('create table t(a text)');db.prepare('insert into t values (?)').run('ok');if(db.prepare('select a from t').get().a!=='ok')process.exit(1);console.log('native sqlite ok',v);db.close()"
+
+      - name: Run installed CLI, initialize isolated database and run Git E2E
+        run: |
+          set -euo pipefail
+          cli="$DEJAVU_PREFIX/node_modules/dejavu-terminal/dist/index.js"
+          data="$RUNNER_TEMP/dejavu-appdata"
+          repo="$RUNNER_TEMP/dejavu-e2e-repo"
+          export APPDATA="$data"
+          mkdir -p "$data" "$repo"
+          node "$cli" --version
+          node "$cli" --help
+          node "$cli" doctor
+
+          git -C "$repo" init -q
+          git -C "$repo" config user.email ci@example.invalid
+          git -C "$repo" config user.name 'CI Audit'
+          printf 'alpha\n' > "$repo/alpha.txt"
+          git -C "$repo" add alpha.txt
+          git -C "$repo" commit -q -m 'feat: initial commit'
+
+          node "$cli" init --non-interactive --scan-root "$repo" --skip-github --skip-shell --skip-history
+          node "$cli" briefing
+          node "$cli" recall
+          node "$cli" projects
+          node "$cli" contributions
+          node "$cli" sessions
+          node "$cli" timeline
+          node "$cli" search initial
+          node "$cli" status
+          node "$cli" background status
+          node "$cli" db stats
+          node "$cli" db integrity
+
+          backup="$RUNNER_TEMP/dejavu-backup.db"
+          node "$cli" backup --output "$backup"
+          test -f "$backup"
+          node "$cli" restore "$backup" --yes
+          node "$cli" db integrity
+          node "$cli" search initial | grep -q 'RESULTS'

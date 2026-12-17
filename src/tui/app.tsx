@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useReducer, useState } from 'react';
 import { render, useApp, useInput, useWindowSize } from 'ink';
-import { pauseShellTracking, resumeShellTracking } from '../shell/powershell.js';
-import { loadSnapshot, searchStore } from './data/queries.js';
+import { getPlatformAdapter } from '../platform/index.js';
+import { loadSnapshot, refreshDiagnosticsProbe, searchStore } from './data/queries.js';
 import { computeLayout, clampCursor } from './lib/layout.js';
 import {
   initialNavigationState,
@@ -278,13 +278,19 @@ export function Dashboard(): React.JSX.Element {
   useEffect(() => {
     let cancelled = false;
     setLoading(true);
-    const timer = setTimeout(() => {
+    const load = (): void => {
       const snapshot = loadSnapshot();
       if (!cancelled) {
         setData(snapshot);
         setLoading(false);
       }
-    }, 0);
+    };
+    const timer = setTimeout(load, 0);
+    // Process-based diagnostics are collected asynchronously and folded into
+    // the next snapshot, keeping loadSnapshot() free of blocking probes.
+    void refreshDiagnosticsProbe().then(() => {
+      if (!cancelled) load();
+    });
     return () => {
       cancelled = true;
       clearTimeout(timer);
@@ -344,8 +350,9 @@ export function Dashboard(): React.JSX.Element {
 
   const confirmPause = useCallback((confirmed: boolean) => {
     if (confirmed) {
-      if (data.tracking.isPaused) resumeShellTracking();
-      else pauseShellTracking();
+      const integration = getPlatformAdapter().shellIntegration;
+      if (data.tracking.isPaused) integration.resume();
+      else integration.pause();
       refresh();
     }
     dispatch({ type: 'overlay', overlay: 'none' });
@@ -529,7 +536,9 @@ export function startDashboard(): void {
   if (!process.stdin.isTTY || !process.stdout.isTTY) {
     const snapshot = loadSnapshot();
     console.log('DEJAVU dashboard requires an interactive terminal.');
-    console.log('Run `dejavu` from Windows Terminal or an interactive PowerShell session.');
+    console.log(process.platform === 'darwin'
+      ? 'Run `dejavu` from Terminal.app, iTerm2 or any interactive Zsh/Bash/Fish session.'
+      : 'Run `dejavu` from Windows Terminal or an interactive PowerShell session.');
     console.log('');
     if (snapshot.health.database === 'error') {
       console.error('Failed to load the DEJAVU database snapshot.');

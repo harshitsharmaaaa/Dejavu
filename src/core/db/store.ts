@@ -1,9 +1,92 @@
 import Database from 'better-sqlite3';
+import { lstatSync, readdirSync, realpathSync } from 'fs';
 import { generateId } from '../ids/ids.js';
 import { nowUTC } from '../time/time.js';
 import type { PullRequest } from '../../github/types.js';
 import type { RawCommandEvent } from '../../sources/types.js';
 import { gitHubSlugFromRemoteUrl } from '../repositories/remote.js';
+
+/**
+ * Path identity normalization for project/repository matching.
+ *
+ * Windows filesystems are case-insensitive, so both stored and queried paths
+ * are lowercased. Case-sensitive filesystems (including macOS volumes that are
+ * case-sensitive) must preserve case: `~/Projects/demo` and `~/projects/demo`
+ * are different repositories and must never share activity.
+ */
+function normalizeIdentityPath(value: string): string {
+  const forward = value.replace(/\\/g, '/');
+  return process.platform === 'win32' ? forward.toLowerCase() : forward;
+}
+
+/** SQL mirror of {@link normalizeIdentityPath} for a stored path column. */
+function identityPathSql(column: string): string {
+  return process.platform === 'win32'
+    ? `lower(replace(${column}, '\\', '/'))`
+    : `replace(${column}, '\\', '/')`;
+}
+
+/**
+ * Filesystem-canonical path identity for POSIX matching.
+ *
+ * Spelling is not identity: on a case-insensitive volume
+ * `/Users/dev/projects/demo` and `/Users/dev/Projects/demo` are the same
+ * directory (and symlinks alias directories on every volume), while on a
+ * case-sensitive volume those spellings are distinct directories that must
+ * never be merged. `realpathSync` alone does not settle this — on
+ * case-insensitive APFS it preserves the caller's casing. So walk the
+ * existing path component by component, replacing each component with the
+ * actual on-disk directory entry name (exact match first, then
+ * case-insensitive), resolve symlinks along the way, and append any
+ * non-existent remainder verbatim. Two spellings canonicalize equal iff
+ * they denote the same existing directory (or share the same existing
+ * ancestor plus identical remainder), and stay distinct when the
+ * filesystem keeps them distinct.
+ */
+function computeFilesystemCanonicalPath(value: string): string {
+  const forward = value.replace(/\\/g, '/');
+  const absolute = forward.startsWith('/')
+    ? forward
+    : `${process.cwd().replace(/\\/g, '/')}/${forward}`;
+  const segments = absolute.split('/').filter((segment) => segment.length > 0 && segment !== '.');
+  const listings = new Map<string, string[]>();
+  let current = '';
+  let index = 0;
+  for (; index < segments.length; index++) {
+    const parent = current === '' ? '/' : current;
+    let entries = listings.get(parent);
+    if (!entries) {
+      try {
+        entries = readdirSync(parent);
+      } catch {
+        entries = [];
+      }
+      listings.set(parent, entries);
+    }
+    const segment = segments[index];
+    const actual = entries.find((entry) => entry === segment)
+      ?? entries.find((entry) => entry.toLowerCase() === segment.toLowerCase());
+    if (actual === undefined) break;
+    current = `${parent === '/' ? '' : parent}/${actual}`;
+    try {
+      if (lstatSync(current).isSymbolicLink()) {
+        current = realpathSync(current).replace(/\\/g, '/');
+      }
+    } catch {
+      // Vanished between listing and lstat: keep the walked spelling.
+    }
+  }
+  if (index < segments.length) {
+    current = `${current}/${segments.slice(index).join('/')}`;
+  }
+  try {
+    current = realpathSync(current).replace(/\\/g, '/');
+  } catch {
+    // Remainder does not exist; the walked existing prefix plus verbatim
+    // remainder is the identity.
+  }
+  return current.length > 1 ? current.replace(/\/+$/, '') : current;
+}
 
 /** Tables cleared by `purge` with no date window (child rows before parents). */
 export const PURGE_TABLES = [
@@ -100,13 +183,26 @@ export interface IngestionCheckpoint {
 }
 
 export class Store {
+  /** Memoized filesystem-canonical identities (POSIX matching), cleared on upsert. */
+  private readonly canonicalCache = new Map<string, string>();
+
   constructor(private readonly db: InstanceType<typeof Database>) {}
 
   getDb(): InstanceType<typeof Database> {
     return this.db;
   }
 
+  private canonicalIdentity(path: string): string {
+    const cached = this.canonicalCache.get(path);
+    if (cached !== undefined) return cached;
+    if (this.canonicalCache.size > 10000) this.canonicalCache.clear();
+    const identity = computeFilesystemCanonicalPath(path);
+    this.canonicalCache.set(path, identity);
+    return identity;
+  }
+
   upsertProject(path: string, name: string, createdByScan = 'scan'): string {
+    this.canonicalCache.clear();
     const now = nowUTC().toISOString();
     const existing = this.db.prepare('SELECT id FROM projects WHERE path = ?').get(path) as { id: string } | undefined;
     if (existing) {
@@ -121,13 +217,14 @@ export class Store {
   }
 
   private pathCandidates<T extends { path: string }>(table: 'projects' | 'repositories', filePathOrDir: string): T[] {
-    const normalized = filePathOrDir.replace(/\\/g, '/').toLowerCase();
+    const normalized = normalizeIdentityPath(filePathOrDir);
     const column = table === 'projects' ? 'path' : 'local_path';
+    const normalizedColumn = identityPathSql(column);
     // Select stored ANCESTORS of the input (not descendants). substr-based
     // comparison avoids LIKE wildcards in paths that contain % or _.
     return this.db.prepare(
       `SELECT * FROM (
-         SELECT *, lower(replace(${column}, '\\', '/')) AS normalized_path FROM ${table}
+         SELECT *, ${normalizedColumn} AS normalized_path FROM ${table}
        )
         WHERE normalized_path = ?
            OR (substr(?, 1, length(normalized_path)) = normalized_path
@@ -137,13 +234,30 @@ export class Store {
   }
 
   findProjectForPath(filePathOrDir: string): { id: string; path: string; name: string } | null {
-    const normalized = filePathOrDir.replace(/\\/g, '/').toLowerCase();
+    if (process.platform !== 'win32') {
+      // POSIX: match by filesystem-canonical identity so case/symlink
+      // aliases of the same directory resolve to the indexed project while
+      // genuinely distinct case-sensitive directories stay separate.
+      const incoming = this.canonicalIdentity(filePathOrDir);
+      const projects = this.db.prepare('SELECT id, path, name FROM projects').all() as Array<{ id: string; path: string; name: string }>;
+      let best: { id: string; path: string; name: string } | null = null;
+      let longest = -1;
+      for (const proj of projects) {
+        const projIdentity = this.canonicalIdentity(proj.path);
+        if ((incoming === projIdentity || incoming.startsWith(`${projIdentity}/`)) && projIdentity.length > longest) {
+          longest = projIdentity.length;
+          best = proj;
+        }
+      }
+      return best;
+    }
+    const normalized = normalizeIdentityPath(filePathOrDir);
     const projects = this.pathCandidates<{ id: string; path: string; name: string }>('projects', filePathOrDir);
     let bestMatch: { id: string; path: string; name: string } | null = null;
     let longestPathLen = -1;
 
     for (const proj of projects) {
-      const projPath = proj.path.replace(/\\/g, '/').toLowerCase();
+      const projPath = normalizeIdentityPath(proj.path);
       if (normalized === projPath || normalized.startsWith(projPath + '/')) {
         if (projPath.length > longestPathLen) {
           longestPathLen = projPath.length;
@@ -155,11 +269,28 @@ export class Store {
   }
 
   findRepositoryForPath(filePathOrDir: string): { id: string; fullName: string; localPath: string; remoteUrl: string | null } | null {
-    const normalized = filePathOrDir.replace(/\\/g, '/').toLowerCase();
+    if (process.platform !== 'win32') {
+      const incoming = this.canonicalIdentity(filePathOrDir);
+      const repos = this.db.prepare(
+        'SELECT id, full_name, local_path, remote_url FROM repositories WHERE local_path IS NOT NULL',
+      ).all() as Array<{ id: string; full_name: string; local_path: string; remote_url: string | null }>;
+      let best: { id: string; fullName: string; localPath: string; remoteUrl: string | null } | null = null;
+      let longest = -1;
+      for (const repo of repos) {
+        const repoIdentity = this.canonicalIdentity(repo.local_path);
+        if ((incoming === repoIdentity || incoming.startsWith(`${repoIdentity}/`)) && repoIdentity.length > longest) {
+          longest = repoIdentity.length;
+          best = { id: repo.id, fullName: repo.full_name, localPath: repo.local_path, remoteUrl: repo.remote_url };
+        }
+      }
+      return best;
+    }
+    const normalized = normalizeIdentityPath(filePathOrDir);
+    const normalizedColumn = identityPathSql('local_path');
     const repos = this.db.prepare(
       `SELECT id, full_name, local_path, remote_url FROM (
          SELECT id, full_name, local_path, remote_url,
-                lower(replace(local_path, '\\', '/')) AS normalized_path FROM repositories
+                ${normalizedColumn} AS normalized_path FROM repositories
        )
         WHERE normalized_path = ?
            OR (substr(?, 1, length(normalized_path)) = normalized_path
@@ -170,7 +301,7 @@ export class Store {
     let longestPathLen = -1;
 
     for (const repo of repos) {
-      const repoPath = repo.local_path.replace(/\\/g, '/').toLowerCase();
+      const repoPath = normalizeIdentityPath(repo.local_path);
       if (normalized === repoPath || normalized.startsWith(repoPath + '/')) {
         if (repoPath.length > longestPathLen) {
           longestPathLen = repoPath.length;
@@ -187,6 +318,7 @@ export class Store {
     remoteUrl: string | null = null,
     defaultBranch: string | null = null,
   ): string {
+    this.canonicalCache.clear();
     const now = nowUTC().toISOString();
     const existing = this.db.prepare('SELECT id FROM repositories WHERE local_path = ?').get(localPath) as { id: string } | undefined;
     if (existing) {
@@ -287,7 +419,7 @@ export class Store {
     // Ensure session exists
     const existingSession = this.db.prepare('SELECT id FROM sessions WHERE id = ?').get(sessionId);
     if (!existingSession) {
-      this.upsertSession(sessionId, 'powershell', utc(event.executedAt) || event.executedAt);
+      this.upsertSession(sessionId, event.shell || 'powershell', utc(event.executedAt) || event.executedAt);
     }
 
     // Re-importing the same command must not inflate session command counts.
