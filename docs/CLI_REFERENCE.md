@@ -32,8 +32,19 @@
 | `commits [--last N] [--project]` | Indexed commits |
 | `activity` | Cross-project Git events |
 | `prs [--all\|--open\|--merged\|--closed\|--mine\|--attention\|--stale\|--review-requested\|--failed-checks]` | PR list |
-| `pr <number>` | PR detail with reviews and checks |
-| `sync [--github\|--git\|--ingest\|--all\|--status]` | Synchronize collectors; `--status` is read-only health output |
+| `pr <number>\|owner/repo#<number>` | PR detail with reviews, checks and conversation statuses |
+| `pr followups [--refresh] [--full]` | Conversation inbox: action required, replies received, needs review, awaiting response, stale, recently resolved |
+| `pr conversations [--status <status>] [--refresh]` | Every tracked conversation with its deterministic status |
+| `pr conversation <PR>` | Full thread(s) for a PR (marks conversations seen locally) |
+| `pr threads <PR>` | My/others' reviews plus unresolved-first review thread resolution |
+| `pr reply <comment-id> "text" [--yes]` | Reply preview; posts only with `--yes` (in-thread for inline comments, new PR comment for general comments) |
+| `pr comment <PR> "text" [--yes]` | New PR comment; preview only without `--yes` |
+| `pr review <PR> --event approve\|request-changes\|comment --message "text" [--yes]` | Submit a review; preview only without `--yes` |
+| `pr sync [--full] [--limit <n>]` | Fetch PR conversation updates now (incremental by default; `--limit 0` = all discovered PRs, default from `github.conversationLimit`) |
+| `pr seen\|snooze\|dismiss <conversation> [--hours N]` | Local inbox state only; never changes GitHub |
+| `sync [--github\|--git\|--ingest\|--all\|--status]` | Synchronize collectors (including PR conversations with `--github`); `--status` is read-only health output |
+
+PR references accept `#123`, `owner/repo#123`, or a GitHub PR URL (add `--repo owner/repo` for bare numbers). Conversation statuses are deterministic — derived from authorship, ordering, @mentions, direct-reply links, GraphQL thread resolution, PR state, and the latest-per-reviewer decision — never from keyword-guessed intent; ambiguous group activity is `needs_review`. Nothing is posted automatically: reply/comment/review commands preview first and require `--yes`.
 
 ## Search and reports
 

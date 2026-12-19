@@ -10,6 +10,7 @@ import { GitCliClient } from '../../git/client.js';
 import { readGitRepositoryHistory } from '../../git/history.js';
 import { GhCliGitHubClient } from '../../github/client.js';
 import { syncGitHub } from '../../github/sync.js';
+import { syncPrConversations } from '../../github/conversationSync.js';
 import { JsonlEventIngestion } from '../../sources/ingestion.js';
 import { isSuppressed } from '../../services/privacyControl.js';
 
@@ -159,6 +160,22 @@ export function registerSyncCommand(program: Command): void {
               console.log(`    CI checks synced:   ${res.checksSynced}`);
               if (res.errors.length > 0) {
                 console.log(`    Encountered ${res.errors.length} warnings during sync.`);
+              }
+              // Phase 4: PR conversations (my comments, replies, threads).
+              // Scheduled runs reach this same path, honoring autoSync above.
+              try {
+                const conversationLimit = loadConfig().github.conversationLimit;
+                const conversations = await syncPrConversations(ghClient, store, {
+                  login: env.ghUser,
+                  limit: conversationLimit > 0 ? conversationLimit : undefined,
+                });
+                console.log(`    Conversation PRs:   ${conversations.prsSynced} synced (${conversations.commentsSynced} comments, ${conversations.threadsSynced} threads${conversations.full ? ', full fetch' : ', incremental'})`);
+                if (conversations.skipped > 0) console.log(`    Conversation PRs skipped by privacy controls: ${conversations.skipped}`);
+                if (conversations.errors.length > 0) {
+                  console.log(`    Encountered ${conversations.errors.length} conversation sync warning(s); previous conversation data preserved.`);
+                }
+              } catch (err) {
+                console.log('    PR conversation sync error: ' + String(err));
               }
             } catch (err) {
               console.log('    GitHub sync error: ' + String(err));

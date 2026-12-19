@@ -13,10 +13,12 @@ import {
   type NavigationState,
 } from './lib/navigation.js';
 import {
+  FOLLOWUP_FILTERS,
   PR_FILTERS,
   TIMELINE_FILTERS,
   checkStatus,
   filterEvents,
+  filterFollowUps,
   filterProjects,
   filterPullRequests,
   gitItems,
@@ -25,12 +27,17 @@ import {
   reviewStatus,
   sortPullRequests,
 } from './lib/filters.js';
+import { composeActionForKey, createCompose, reduceCompose, type ComposeDraft } from './lib/compose.js';
+import { withServices } from '../services/context.js';
+import { postConversationReply, postPrComment, resolvePrRef } from '../services/followups.js';
+import { GhCliGitHubClient } from '../github/client.js';
 import { localTime, relativeTime, truncate } from './lib/search.js';
 import { AppShell } from './layout/AppShell.js';
 import { Overview } from './views/Overview.js';
 import { Projects } from './views/Projects.js';
 import { Git } from './views/Git.js';
 import { PullRequests } from './views/PullRequests.js';
+import { FollowUps, type ComposeState } from './views/FollowUps.js';
 import { Timeline } from './views/Timeline.js';
 import { Search, type SearchStatus } from './views/Search.js';
 import { Sessions } from './views/Sessions.js';
@@ -49,6 +56,7 @@ import type {
   DetailData,
   DetailSection,
   EventRecord,
+  FollowUpRecord,
   ProjectRecord,
   PullRequestRecord,
   RepositoryRecord,
@@ -241,6 +249,27 @@ export function buildDetail(
     };
   }
 
+  if (view === 'followups') {
+    const filter = FOLLOWUP_FILTERS[filterIndex] ?? 'action';
+    const record = filterFollowUps(data.followUps ?? [], filter, query)[cursor] as FollowUpRecord | undefined;
+    if (!record) return null;
+    return {
+      title: `${record.repositoryName} #${record.prNumber} — ${record.prTitle}`,
+      subtitle: record.kind === 'thread' ? 'Review thread' : 'PR discussion',
+      sections: [
+        { label: 'Status', value: record.status.replace(/_/g, ' ').toUpperCase(), tone: record.status === 'action_required' || record.status === 'my_reply_pending' ? 'bad' : record.status === 'resolved' ? 'good' : 'warn' },
+        { label: 'Reason', value: record.reason },
+        { label: 'Pull request', value: `#${record.prNumber} (${record.prState})` },
+        { label: 'URL', value: record.prUrl || 'not available', tone: record.prUrl ? 'default' : 'muted' },
+        { label: 'Participants', value: String(record.participantCount) },
+        { label: 'Last activity', value: relativeTime(record.latestActivityAt), tone: record.isNew ? 'warn' : 'default' },
+        { label: 'Thread', value: record.kind === 'thread' ? `${record.threadPath || 'unknown path'} · resolved: ${record.threadResolved === null ? 'unknown' : String(record.threadResolved)}` : 'general discussion' },
+        { label: 'Reply', value: record.replyTargetGithubId ? `in-thread to @${record.replyTargetAuthor || 'unknown'} (${record.replyTargetGithubId})` : 'new PR comment', tone: 'muted' },
+      ],
+      lines: record.threadLines.slice(0, 30),
+    };
+  }
+
   if (view === 'overview') {
     const item = data.attention[cursor];
     if (!item) return null;
@@ -269,6 +298,7 @@ export function Dashboard(): React.JSX.Element {
   const [results, setResults] = useState<SearchResult[]>([]);
   const [searchStatus, setSearchStatus] = useState<SearchStatus>('idle');
   const [now, setNow] = useState(() => new Date());
+  const [compose, setCompose] = useState<ComposeDraft | null>(null);
 
   useEffect(() => {
     const timer = setInterval(() => setNow(new Date()), 30_000);
@@ -358,7 +388,46 @@ export function Dashboard(): React.JSX.Element {
     dispatch({ type: 'overlay', overlay: 'none' });
   }, [data.tracking.isPaused, refresh]);
 
+  const postWithCompose = useCallback(async (draft: ComposeDraft): Promise<void> => {
+    try {
+      await withServices(async (context) => {
+        const client = new GhCliGitHubClient();
+        const record = draft.record;
+        const target = record.replyTargetGithubId ? context.store.getPrComment(record.replyTargetGithubId) : null;
+        if (target && record.replyTargetKind === 'review_comment') {
+          await postConversationReply(context, client, target, draft.text);
+        } else {
+          const pr = resolvePrRef(context, `${record.repositoryName}#${record.prNumber}`);
+          await postPrComment(context, client, pr, draft.text);
+        }
+      });
+      setCompose((current) => (current ? reduceCompose(current, { type: 'post-success' }) : current));
+      refresh();
+    } catch (cause) {
+      const message = `Post failed: ${String(cause).slice(0, 160)}`;
+      setCompose((current) => (current ? reduceCompose(current, { type: 'post-failure', message }) : current));
+    }
+  }, [refresh]);
+
   useInput((input, key) => {
+    // Reply composer owns the keyboard while open (typing, preview, confirm).
+    // All transitions go through the pure compose reducer (lib/compose.ts).
+    if (compose) {
+      const action = composeActionForKey(input, key);
+      if (!action) return;
+      const next = reduceCompose(compose, action);
+      setCompose(next);
+      if (next?.busy && !compose.busy) void postWithCompose(next);
+      return;
+    }
+
+    if (nav.view === 'followups' && nav.overlay === 'none' && input.toLowerCase() === 'r' && !key.ctrl && !key.meta) {
+      const filter = FOLLOWUP_FILTERS[nav.filterIndex] ?? 'action';
+      const record = filterFollowUps(data.followUps ?? [], filter, nav.query)[cursor] as FollowUpRecord | undefined;
+      if (record) setCompose(createCompose(record));
+      return;
+    }
+
     if (nav.overlay === 'confirm-pause') {
       const value = input.toLowerCase();
       if (value === 'y') { confirmPause(true); return; }
@@ -390,7 +459,9 @@ export function Dashboard(): React.JSX.Element {
     if (action.type === 'page') action = { ...action, pageSize: layout.pageSize };
     if (action.type === 'end') action = { ...action, count };
     if (action.type === 'tab') {
-      const tabCount = nav.view === 'prs'
+      const tabCount = nav.view === 'followups'
+        ? FOLLOWUP_FILTERS.length
+        : nav.view === 'prs'
         ? PR_FILTERS.length
         : nav.view === 'timeline'
           ? TIMELINE_FILTERS.length
@@ -422,6 +493,7 @@ export function Dashboard(): React.JSX.Element {
     results,
     searchStatus,
     refreshToken,
+    compose: compose ? { stage: compose.stage, text: compose.text, targetLabel: compose.targetLabel, busy: compose.busy, error: compose.error } : null,
   });
 
   return (
@@ -449,9 +521,10 @@ interface RenderViewArgs {
   results: SearchResult[];
   searchStatus: SearchStatus;
   refreshToken: number;
+  compose?: ComposeState | null;
 }
 
-function renderView({ view, data, layout, cursor, nav, results, searchStatus, refreshToken }: RenderViewArgs): React.ReactNode {
+function renderView({ view, data, layout, cursor, nav, results, searchStatus, refreshToken, compose = null }: RenderViewArgs): React.ReactNode {
   switch (view) {
     case 'overview':
       return <Overview data={data} layout={layout} />;
@@ -487,6 +560,18 @@ function renderView({ view, data, layout, cursor, nav, results, searchStatus, re
           sortIndex={nav.sortIndex}
           query={nav.query}
           searchFocused={nav.searchFocused}
+        />
+      );
+    case 'followups':
+      return (
+        <FollowUps
+          data={data}
+          layout={layout}
+          cursor={cursor}
+          filterIndex={nav.filterIndex}
+          query={nav.query}
+          searchFocused={nav.searchFocused}
+          compose={compose}
         />
       );
     case 'timeline':

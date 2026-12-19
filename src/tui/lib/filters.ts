@@ -7,6 +7,8 @@ import type {
   CommitRecord,
   DashboardSnapshot,
   EventRecord,
+  FollowUpFilter,
+  FollowUpRecord,
   PrFilter,
   ProjectRecord,
   PullRequestRecord,
@@ -17,6 +19,7 @@ import type {
 } from '../types.js';
 
 export const PR_FILTERS: PrFilter[] = ['all', 'open', 'merged', 'failed', 'review', 'pending', 'closed'];
+export const FOLLOWUP_FILTERS: FollowUpFilter[] = ['action', 'replies', 'awaiting', 'resolved', 'all'];
 export const TIMELINE_FILTERS: TimelineFilter[] = ['all', 'git', 'github', 'terminal', 'files'];
 export const PR_SORTS: Array<'updated' | 'repository' | 'number' | 'status'> = ['updated', 'repository', 'number', 'status'];
 
@@ -82,6 +85,39 @@ export function filterPullRequests(
       String(pr.number).includes(needle) ||
       (pr.sourceBranch || '').toLowerCase().includes(needle) ||
       (pr.author || '').toLowerCase().includes(needle));
+  }
+  return result;
+}
+
+export function filterFollowUps(
+  records: FollowUpRecord[],
+  filter: FollowUpFilter,
+  query = '',
+): FollowUpRecord[] {
+  const needle = query.trim().toLowerCase();
+  let result = records.filter((record) => {
+    switch (filter) {
+      case 'action':
+        return !record.snoozed && !record.dismissed
+          && (record.status === 'action_required' || record.status === 'my_reply_pending'
+            || record.status === 'reply_received' || record.status === 'needs_review');
+      case 'replies':
+        return record.status === 'reply_received' || record.status === 'my_reply_pending';
+      case 'awaiting':
+        return record.status === 'awaiting_response';
+      case 'resolved':
+        return record.status === 'resolved';
+      default:
+        return true;
+    }
+  });
+  if (needle) {
+    result = result.filter((record) =>
+      record.repositoryName.toLowerCase().includes(needle) ||
+      record.prTitle.toLowerCase().includes(needle) ||
+      String(record.prNumber).includes(needle) ||
+      (record.lastOtherAuthor || '').toLowerCase().includes(needle) ||
+      record.reason.toLowerCase().includes(needle));
   }
   return result;
 }
@@ -197,6 +233,7 @@ export function itemCountForView(
     case 'projects': return filterProjects(projectItems(data, filterIndex), query).length;
     case 'git': return gitItems(data, gitTab, query).length;
     case 'prs': return filterPullRequests(data.prs, filter as PrFilter, query).length;
+    case 'followups': return filterFollowUps(data.followUps ?? [], FOLLOWUP_FILTERS[filterIndex] ?? 'action', query).length;
     case 'timeline': return filterEvents(data.events, filter as TimelineFilter, query).length;
     case 'search': return 0;
     case 'sessions': return query

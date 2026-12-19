@@ -1,10 +1,14 @@
 /** Shared domain types for the DEJAVU terminal application. */
 
+import type { FollowUpStatus } from '../github/conversations.js';
+export type { FollowUpStatus };
+
 export type ViewId =
   | 'overview'
   | 'projects'
   | 'git'
   | 'prs'
+  | 'followups'
   | 'timeline'
   | 'search'
   | 'sessions'
@@ -17,6 +21,7 @@ export type ViewId =
   | 'diagnostics';
 
 export type PrFilter = 'all' | 'open' | 'merged' | 'failed' | 'review' | 'pending' | 'closed';
+export type FollowUpFilter = 'action' | 'replies' | 'awaiting' | 'resolved' | 'all';
 export type GitTab = 'commits' | 'branches' | 'repositories';
 export type TimelineFilter = 'all' | 'git' | 'github' | 'terminal' | 'files';
 export type HealthState = 'ok' | 'warning' | 'error' | 'unknown';
@@ -89,6 +94,34 @@ export interface PullRequestRecord {
   checkCount: number;
   reviewCount: number;
   lastSyncAt: string | null;
+}
+
+export interface FollowUpRecord {
+  key: string;
+  kind: 'issue' | 'thread';
+  repositoryName: string;
+  prNumber: number;
+  prTitle: string;
+  prState: string;
+  prUrl: string | null;
+  status: FollowUpStatus;
+  reason: string;
+  latestActivityAt: string | null;
+  lastOtherAuthor: string | null;
+  lastOtherSnippet: string | null;
+  threadResolved: boolean | null;
+  threadOutdated: boolean;
+  threadPath: string | null;
+  participantCount: number;
+  commentCount: number;
+  isNew: boolean;
+  snoozed: boolean;
+  dismissed: boolean;
+  /** Latest comment by someone else — the natural reply target, if any. */
+  replyTargetGithubId: string | null;
+  replyTargetKind: 'issue_comment' | 'review_comment' | 'review_body' | null;
+  replyTargetAuthor: string | null;
+  threadLines: string[];
 }
 
 export type CheckStatus = 'failed' | 'pending' | 'passed' | 'unknown';
@@ -225,6 +258,7 @@ export interface DashboardSnapshot {
   commits: CommitRecord[];
   branches: BranchRecord[];
   prs: PullRequestRecord[];
+  followUps: FollowUpRecord[];
   events: EventRecord[];
   sessions: SessionRecord[];
   commands: CommandRecord[];

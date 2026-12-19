@@ -12,6 +12,7 @@ const VIEW_SUBTITLES: Record<ViewId, string> = {
   projects: 'Repository management',
   git: 'Cross-project Git activity',
   prs: 'Review and CI intelligence',
+  followups: 'PR conversations needing you',
   timeline: 'Chronological activity',
   search: 'Local activity search',
   sessions: 'Terminal sessions',

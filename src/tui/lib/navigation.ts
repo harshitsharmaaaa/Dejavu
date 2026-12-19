@@ -15,6 +15,7 @@ export const NAV_ITEMS: NavItem[] = [
   { id: 'projects', label: 'Projects', short: 'PJ', digit: '2', group: 'workspace' },
   { id: 'git', label: 'Git', short: 'GT', digit: '3', group: 'workspace' },
   { id: 'prs', label: 'Pull Requests', short: 'PR', digit: '4', group: 'workspace' },
+  { id: 'followups', label: 'PR Follow-ups', short: 'FU', digit: 'F', group: 'workspace' },
   { id: 'timeline', label: 'Timeline', short: 'TL', digit: '5', group: 'workspace' },
   { id: 'search', label: 'Search', short: 'SE', digit: '6', group: 'workspace' },
   { id: 'sessions', label: 'Sessions', short: 'SS', digit: '7', group: 'workspace' },

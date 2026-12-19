@@ -10,6 +10,7 @@ const SHORTCUTS: Partial<Record<ViewId, string>> = {
   projects: '[↑↓] Select  [↵] Details  [/] Filter search',
   git: '[←→] Tabs  [↵] Details  [R] Refresh',
   prs: '[←→] Filters  [F] Cycle  [↵] Details',
+  followups: '[←→] Groups  [↵] Thread  [R] Reply',
   timeline: '[←→] Source  [↵] Details  [PgUp/PgDn] Page',
   search: '[/] Focus input  [↵] Run  [Esc] Leave input',
   sessions: '[↑↓] Select  [↵] History',
