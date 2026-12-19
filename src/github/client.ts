@@ -1,7 +1,8 @@
 import { execFile } from 'child_process';
 import { promisify } from 'util';
 import { GitHubError } from '../core/errors.js';
-import { CheckRun, GitHubClient, ListPRsOptions, PullRequest, Review } from './types.js';
+import { CheckRun, GitHubClient, ListPRsOptions, PrComment, PullRequest, Review, ReviewEvent, ReviewThread } from './types.js';
+import { redactSecrets } from '../core/secrets/redaction.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -54,6 +55,33 @@ interface GhPullDetail {
   user?: { login: string };
 }
 
+interface GhApiComment {
+  id: number;
+  user?: { login: string };
+  body?: string | null;
+  created_at: string | null;
+  updated_at: string | null;
+  html_url?: string | null;
+  in_reply_to_id?: number | null;
+  pull_request_review_id?: number | null;
+  path?: string | null;
+  line?: number | null;
+  original_line?: number | null;
+  commit_id?: string | null;
+}
+
+const REVIEW_THREADS_QUERY = `query($owner:String!,$name:String!,$number:Int!,$after:String){
+  repository(owner:$owner,name:$name){
+    pullRequest(number:$number){
+      reviewThreads(first:100,after:$after){
+        pageInfo{ hasNextPage endCursor }
+        nodes{ id isResolved isOutdated path line
+          comments(first:100){ nodes{ databaseId } } }
+      }
+    }
+  }
+}`;
+
 function fullNameFromApiUrl(url: string): string {
   const marker = '/repos/';
   const index = url.indexOf(marker);
@@ -69,7 +97,7 @@ async function retryWithBackoff<T>(fn: () => Promise<T>, maxRetries = 2, baseDel
       attempt++;
       const msg = String(error).toLowerCase();
       const isRateLimit = msg.includes('rate limit') || msg.includes('403');
-      const isTransient = msg.includes('timeout') || msg.includes('connection') || msg.includes('500') || msg.includes('502') || msg.includes('503');
+      const isTransient = msg.includes('timeout') || msg.includes('connection') || msg.includes('500') || msg.includes('502') || msg.includes('503') || msg.includes('unexpected end of json');
 
       if (attempt > maxRetries || (!isRateLimit && !isTransient)) {
         throw error;
@@ -157,19 +185,21 @@ export class GhCliGitHubClient implements GitHubClient {
   async getReviews(number: number, repositoryFullName: string): Promise<Review[]> {
     const pullRequestId = repositoryFullName + ':' + number;
     try {
-      const { stdout } = await retryWithBackoff(async () =>
-        (await this.runGh([
+      // Parse inside the retry: a truncated gh response (observed live on a
+      // large PR) is transient and must not fail the whole fetch unretried.
+      const items = await retryWithBackoff(async () => {
+        const { stdout } = (await this.runGh([
           'api', 'repos/' + repositoryFullName + '/pulls/' + number + '/reviews',
-        ])) as { stdout: string; stderr: string },
-      );
-      const items = JSON.parse(stdout) as Array<{
-        id: number;
-        user?: { login: string };
-        state: string;
-        submitted_at: string | null;
-        commit_id?: string | null;
-        body?: string | null;
-      }>;
+        ])) as { stdout: string; stderr: string };
+        return JSON.parse(stdout) as Array<{
+          id: number;
+          user?: { login: string };
+          state: string;
+          submitted_at: string | null;
+          commit_id?: string | null;
+          body?: string | null;
+        }>;
+      });
       return items.map((item) => ({
         id: String(item.id),
         pullRequestId,
@@ -295,6 +325,252 @@ export class GhCliGitHubClient implements GitHubClient {
     throw new GitHubError(
       `Failed to fetch check runs for PR #${number} in ${repositoryFullName}: ${String(checksCommandError)}`,
     );
+  }
+
+  async getAuthenticatedUser(): Promise<string | null> {
+    try {
+      const { stdout } = await retryWithBackoff(async () =>
+        (await this.runGh(['api', 'user'])) as { stdout: string; stderr: string },
+      );
+      const parsed = JSON.parse(stdout) as { login?: string };
+      return parsed.login || null;
+    } catch (error) {
+      throw new GitHubError('Failed to resolve the authenticated GitHub user: ' + String(error));
+    }
+  }
+
+  async discoverConversationPRs(login: string, limit = 0): Promise<PullRequest[]> {
+    // Comprehensive paginated discovery across all participation queries.
+    // `limit <= 0` means "all matching PRs" (bounded only by per-query page
+    // safety caps); a positive limit caps the merged unique set, with
+    // participatory queries first so they keep priority under the cap.
+    // Search items are deduplicated BEFORE per-PR detail fetches.
+    const cap = limit > 0 ? limit : Number.POSITIVE_INFINITY;
+    const queries = [
+      'is:pr commenter:@me',
+      'is:pr reviewed-by:@me',
+      'is:pr mentions:@me',
+      'is:pr author:@me',
+    ];
+    const unique = new Map<string, { item: GhSearchIssue; fullName: string }>();
+    for (const query of queries) {
+      if (unique.size >= cap) break;
+      const items = await this.searchIssueItems(query, cap);
+      for (const item of items) {
+        const fullName = fullNameFromApiUrl(item.repository_url || '');
+        const key = fullName.toLowerCase() + ':' + item.number;
+        if (!unique.has(key)) unique.set(key, { item, fullName });
+        if (unique.size >= cap) break;
+      }
+    }
+    void login;
+    const prs: PullRequest[] = [];
+    for (const { item, fullName } of unique.values()) {
+      // Open PRs need no detail call for conversation sync: the search item
+      // already carries repo/number/title/state/author/updated_at/url.
+      // Closed items still fetch detail to distinguish merged from closed.
+      if (item.state === 'open') {
+        prs.push(this.fromSearch(item, fullName));
+        continue;
+      }
+      const detail = await this.fetchPullDetail(fullName, item.number);
+      prs.push(detail ? this.fromSearchAndDetail(item, fullName, detail) : this.fromSearch(item, fullName));
+    }
+    return prs;
+  }
+
+  async getIssueComments(number: number, repositoryFullName: string, since?: string | null): Promise<PrComment[]> {
+    const base = 'repos/' + repositoryFullName + '/issues/' + number + '/comments';
+    const items = await this.paginateApi(base, since);
+    const pullRequestId = repositoryFullName + ':' + number;
+    return items.map((item) => this.fromApiComment(item, pullRequestId, 'issue_comment', repositoryFullName));
+  }
+
+  async getReviewComments(number: number, repositoryFullName: string, since?: string | null): Promise<PrComment[]> {
+    const base = 'repos/' + repositoryFullName + '/pulls/' + number + '/comments';
+    const items = await this.paginateApi(base, since);
+    const pullRequestId = repositoryFullName + ':' + number;
+    return items.map((item) => this.fromApiComment(item, pullRequestId, 'review_comment', repositoryFullName));
+  }
+
+  async getReviewThreads(number: number, repositoryFullName: string): Promise<ReviewThread[]> {
+    const slug = repositoryFullName.split('/');
+    const owner = slug[0] || '';
+    const name = slug.slice(1).join('/') || '';
+    const pullRequestId = repositoryFullName + ':' + number;
+    const threads: ReviewThread[] = [];
+    let after: string | null = null;
+    for (let page = 0; page < 5; page += 1) {
+      const args = [
+        'api', 'graphql',
+        '-f', 'query=' + REVIEW_THREADS_QUERY,
+        '-F', 'owner=' + owner,
+        '-F', 'name=' + name,
+        '-F', 'number=' + String(number),
+      ];
+      if (after) args.push('-F', 'after=' + after);
+      let parsed: {
+        data?: { repository?: { pullRequest?: { reviewThreads?: {
+          pageInfo?: { hasNextPage?: boolean; endCursor?: string | null };
+          nodes?: Array<{
+            id: string; isResolved?: boolean | null; isOutdated?: boolean | null;
+            path?: string | null; line?: number | null;
+            comments?: { nodes?: Array<{ databaseId?: number | null }> };
+          }>;
+        } } } };
+        errors?: Array<{ message?: string }>;
+      };
+      try {
+        const { stdout } = await retryWithBackoff(async () =>
+          (await this.runGh(args)) as { stdout: string; stderr: string },
+        );
+        parsed = JSON.parse(stdout);
+      } catch (error) {
+        throw new GitHubError(`Failed to fetch review threads for PR #${number} in ${repositoryFullName}: ${String(error)}`);
+      }
+      if (parsed.errors && parsed.errors.length > 0) {
+        throw new GitHubError(`Failed to fetch review threads for PR #${number} in ${repositoryFullName}: ${parsed.errors.map((e) => e.message || 'unknown GraphQL error').join('; ')}`);
+      }
+      const connection = parsed.data?.repository?.pullRequest?.reviewThreads;
+      const nodes = connection?.nodes || [];
+      for (const node of nodes) {
+        threads.push({
+          id: 'prt:' + repositoryFullName + ':' + number + ':' + node.id,
+          pullRequestId,
+          githubId: node.id,
+          isResolved: node.isResolved ?? null,
+          isOutdated: node.isOutdated ?? null,
+          path: node.path || null,
+          line: node.line ?? null,
+          commentGithubIds: (node.comments?.nodes || [])
+            .map((c) => (c.databaseId === null || c.databaseId === undefined ? '' : String(c.databaseId)))
+            .filter(Boolean),
+        });
+      }
+      if (!connection?.pageInfo?.hasNextPage || !connection.pageInfo.endCursor) break;
+      after = connection.pageInfo.endCursor;
+    }
+    return threads;
+  }
+
+  async postIssueComment(repositoryFullName: string, number: number, body: string): Promise<PrComment> {
+    const endpoint = 'repos/' + repositoryFullName + '/issues/' + number + '/comments';
+    const item = await this.postApiComment(endpoint, body, repositoryFullName, number);
+    return this.fromApiComment(item, repositoryFullName + ':' + number, 'issue_comment', repositoryFullName);
+  }
+
+  async postReviewCommentReply(repositoryFullName: string, number: number, inReplyToGithubId: string, body: string): Promise<PrComment> {
+    const endpoint = 'repos/' + repositoryFullName + '/pulls/' + number + '/comments';
+    const inReplyTo = Number(inReplyToGithubId);
+    if (!Number.isFinite(inReplyTo)) {
+      throw new GitHubError('Invalid in-reply-to comment id: ' + inReplyToGithubId);
+    }
+    const item = await this.postApiComment(endpoint, body, repositoryFullName, number, ['-F', 'in_reply_to=' + String(inReplyTo)]);
+    return this.fromApiComment(item, repositoryFullName + ':' + number, 'review_comment', repositoryFullName);
+  }
+
+  async submitReview(repositoryFullName: string, number: number, event: ReviewEvent, body: string): Promise<Review> {
+    const endpoint = 'repos/' + repositoryFullName + '/pulls/' + number + '/reviews';
+    try {
+      const { stdout } = await retryWithBackoff(async () =>
+        (await this.runGh(['api', endpoint, '-X', 'POST', '-f', 'event=' + event, '-f', 'body=' + body])) as { stdout: string; stderr: string },
+      );
+      const item = JSON.parse(stdout) as {
+        id: number; user?: { login: string }; state: string; submitted_at: string | null;
+        commit_id?: string | null; body?: string | null; html_url?: string | null;
+      };
+      return {
+        id: String(item.id),
+        pullRequestId: repositoryFullName + ':' + number,
+        author: item.user?.login || null,
+        state: item.state,
+        submittedAt: item.submitted_at,
+        commitSha: item.commit_id || null,
+        body: item.body ? redactSecrets(item.body) : item.body || null,
+        url: item.html_url || null,
+      };
+    } catch (error) {
+      throw new GitHubError(`Failed to submit review for PR #${number} in ${repositoryFullName}: ${String(error)}`);
+    }
+  }
+
+  private async postApiComment(endpoint: string, body: string, repositoryFullName: string, number: number, extra: string[] = []): Promise<GhApiComment> {
+    try {
+      const { stdout } = await retryWithBackoff(async () =>
+        (await this.runGh(['api', endpoint, '-X', 'POST', '-f', 'body=' + body, ...extra])) as { stdout: string; stderr: string },
+      );
+      void repositoryFullName; void number;
+      return JSON.parse(stdout) as GhApiComment;
+    } catch (error) {
+      throw new GitHubError(`Failed to post comment on ${endpoint}: ${String(error)}`);
+    }
+  }
+
+  private async paginateApi(base: string, since?: string | null): Promise<GhApiComment[]> {
+    const collected: GhApiComment[] = [];
+    const seen = new Set<number>();
+    for (let page = 1; page <= 20; page += 1) {
+      let endpoint = base + '?per_page=100&page=' + page;
+      if (since) endpoint += '&since=' + encodeURIComponent(since);
+      let items: GhApiComment[];
+      try {
+        items = await retryWithBackoff(async () => {
+          const { stdout } = (await this.runGh(['api', endpoint])) as { stdout: string; stderr: string };
+          const parsed = JSON.parse(stdout) as unknown;
+          return Array.isArray(parsed) ? (parsed as GhApiComment[]) : [];
+        });
+      } catch (error) {
+        throw new GitHubError(`Failed to fetch comments from ${base}: ${String(error)}`);
+      }
+      for (const item of items) {
+        if (!seen.has(item.id)) { seen.add(item.id); collected.push(item); }
+      }
+      if (items.length < 100) break;
+    }
+    return collected;
+  }
+
+  private async searchIssueItems(query: string, limit: number): Promise<GhSearchIssue[]> {
+    const collected: GhSearchIssue[] = [];
+    // Hard safety bound: at most 20 pages (2,000 items) per query even when
+    // unlimited. Finite limits keep the previous page math.
+    const pages = Number.isFinite(limit) ? Math.max(1, Math.min(20, Math.ceil(limit / 100))) : 20;
+    for (let page = 1; page <= pages; page += 1) {
+      const endpoint = 'search/issues?q=' + encodeURIComponent(query) + '&per_page=100&page=' + page;
+      let items: GhSearchIssue[];
+      try {
+        items = await retryWithBackoff(async () => {
+          const { stdout } = (await this.runGh(['api', endpoint])) as { stdout: string; stderr: string };
+          return ((JSON.parse(stdout) as { items?: GhSearchIssue[] }).items || []) as GhSearchIssue[];
+        });
+      } catch (error) {
+        throw new GitHubError('GitHub search failed: ' + String(error));
+      }
+      if (items.length === 0) break;
+      collected.push(...items);
+      if (collected.length >= limit) break;
+    }
+    return collected;
+  }
+
+  private fromApiComment(item: GhApiComment, pullRequestId: string, kind: PrComment['kind'], repositoryFullName: string): PrComment {
+    return {
+      id: 'ghc:' + repositoryFullName + ':' + item.id,
+      githubId: String(item.id),
+      pullRequestId,
+      kind,
+      author: item.user?.login || null,
+      body: item.body ? redactSecrets(item.body) : item.body || null,
+      createdAt: item.created_at,
+      updatedAt: item.updated_at,
+      url: item.html_url || null,
+      inReplyToId: item.in_reply_to_id === null || item.in_reply_to_id === undefined ? null : String(item.in_reply_to_id),
+      reviewId: item.pull_request_review_id === null || item.pull_request_review_id === undefined ? null : String(item.pull_request_review_id),
+      threadId: null,
+      path: item.path || null,
+      line: item.line ?? item.original_line ?? null,
+      commitId: item.commit_id || null,
+    };
   }
 
   private async enrichPR(pr: PullRequest, repositoryFullName: string, headSha?: string | null): Promise<void> {

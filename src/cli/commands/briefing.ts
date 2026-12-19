@@ -53,6 +53,26 @@ export function formatBriefing(briefing: Briefing, options: { detailed?: boolean
   else for (const item of attention) bullet(`[${item.priority.toUpperCase()}] ${item.title} — ${item.detail} (${item.freshnessLabel})`);
   lines.push('');
 
+  heading('PR follow-ups');
+  const fu = briefing.prFollowUps ?? {
+    actionable: 0, actionRequired: 0, repliesReceived: 0, awaitingResponse: 0,
+    unresolvedThreads: 0, currentUnresolvedThreads: 0, outdatedUnresolvedThreads: 0,
+    lastSyncAt: null, loginKnown: false,
+  };
+  if (!fu.loginKnown) {
+    bullet('GitHub identity not recorded locally; PR follow-up attribution unavailable until `dejavu sync --github` runs.');
+  } else if (fu.actionable === 0 && fu.awaitingResponse === 0) {
+    bullet('No PR conversations need your attention in synchronized data.');
+  } else {
+    bullet(`${fu.actionable} conversation${fu.actionable === 1 ? '' : 's'} need your attention.`);
+    if (fu.actionRequired > 0) bullet(`${fu.actionRequired} ACTION REQUIRED (mentions, direct replies, or requested changes on your PRs).`);
+    if (fu.repliesReceived > 0) bullet(`${fu.repliesReceived} repl${fu.repliesReceived === 1 ? 'y' : 'ies'} received or needs review.`);
+    if (fu.unresolvedThreads > 0) bullet(`${fu.currentUnresolvedThreads} current unresolved review thread${fu.currentUnresolvedThreads === 1 ? '' : 's'} · ${fu.outdatedUnresolvedThreads} outdated.`);
+    if (fu.awaitingResponse > 0) bullet(`${fu.awaitingResponse} awaiting someone else's response.`);
+    bullet(`Last conversation sync: ${fu.lastSyncAt || 'never'} · open with \`dejavu pr followups\``);
+  }
+  lines.push('');
+
   heading('Activity timeline');
   const timeline = options.detailed ? briefing.timeline : briefing.timeline.slice(0, 20);
   if (timeline.length === 0) bullet('No activity events observed in this window.');

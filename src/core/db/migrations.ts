@@ -287,11 +287,68 @@ CREATE INDEX IF NOT EXISTS idx_worktrees_repo ON worktrees (repository_id);
 CREATE INDEX IF NOT EXISTS idx_worktrees_path ON worktrees (path);
 `;
 
+const MIGRATIONS_005 = `
+-- PR conversation tracking. Additive only: bodies are secret-redacted before
+-- storage, GitHub tokens are never stored, and local seen/snooze state is kept
+-- separate from GitHub data so it can never alter remote conversations.
+CREATE TABLE IF NOT EXISTS pr_comments (
+  id TEXT PRIMARY KEY,
+  github_id TEXT NOT NULL,
+  pull_request_id TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  author TEXT NULL,
+  body TEXT NULL,
+  created_at TEXT NULL,
+  updated_at TEXT NULL,
+  url TEXT NULL,
+  in_reply_to_id TEXT NULL,
+  review_id TEXT NULL,
+  thread_id TEXT NULL,
+  path TEXT NULL,
+  line INTEGER NULL,
+  commit_id TEXT NULL,
+  deleted INTEGER NOT NULL DEFAULT 0,
+  first_seen_at TEXT NOT NULL,
+  last_seen_at TEXT NOT NULL,
+  UNIQUE (pull_request_id, github_id, kind),
+  FOREIGN KEY (pull_request_id) REFERENCES pull_requests (id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_pr_comments_pr ON pr_comments (pull_request_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_pr_comments_author ON pr_comments (author, created_at);
+CREATE INDEX IF NOT EXISTS idx_pr_comments_thread ON pr_comments (thread_id);
+
+CREATE TABLE IF NOT EXISTS pr_review_threads (
+  id TEXT PRIMARY KEY,
+  pull_request_id TEXT NOT NULL,
+  github_id TEXT NULL,
+  is_resolved INTEGER NULL,
+  is_outdated INTEGER NULL,
+  path TEXT NULL,
+  line INTEGER NULL,
+  last_sync_at TEXT NULL,
+  UNIQUE (pull_request_id, github_id),
+  FOREIGN KEY (pull_request_id) REFERENCES pull_requests (id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_pr_threads_pr ON pr_review_threads (pull_request_id);
+CREATE INDEX IF NOT EXISTS idx_pr_threads_resolved ON pr_review_threads (is_resolved);
+
+CREATE TABLE IF NOT EXISTS pr_conversation_state (
+  conversation_key TEXT PRIMARY KEY,
+  seen_at TEXT NULL,
+  snoozed_until TEXT NULL,
+  dismissed INTEGER NOT NULL DEFAULT 0,
+  updated_at TEXT NOT NULL
+);
+`;
+
 const EMBEDDED_MIGRATIONS: Record<string, string> = {
   '001_initial': MIGRATIONS_001,
   '002_extensions': MIGRATIONS_002,
   '003_intelligence': MIGRATIONS_003,
   '004_context_intelligence': MIGRATIONS_004,
+  '005_pr_conversations': MIGRATIONS_005,
 };
 
 /**

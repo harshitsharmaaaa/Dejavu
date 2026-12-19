@@ -2,7 +2,7 @@ import Database from 'better-sqlite3';
 import { lstatSync, readdirSync, realpathSync } from 'fs';
 import { generateId } from '../ids/ids.js';
 import { nowUTC } from '../time/time.js';
-import type { PullRequest } from '../../github/types.js';
+import type { PrComment, PullRequest, ReviewThread } from '../../github/types.js';
 import type { RawCommandEvent } from '../../sources/types.js';
 import { gitHubSlugFromRemoteUrl } from '../repositories/remote.js';
 
@@ -95,6 +95,9 @@ export const PURGE_TABLES = [
   'file_events',
   'reviews',
   'check_runs',
+  'pr_comments',
+  'pr_review_threads',
+  'pr_conversation_state',
   'sessions',
   'commits',
   'branch_observations',
@@ -532,8 +535,11 @@ export class Store {
       ).all(pr.number, repositoryId) as Array<{
         id: string; full_name: string; local_path: string | null; remote_url: string | null;
       }>;
+      // The legacy row must belong to THIS repository. A bare `remote:` path
+      // check is unsafe: unrelated repositories also use synthetic remote
+      // rows, and same-numbered PRs there are not duplicates (live-audit:
+      // Dejavu#1's upsert deleted Teacher-ai#1 under concurrency).
       const legacy = legacyCandidates.find((row) =>
-        row.local_path?.startsWith('remote:') ||
         matchesGitHubRepositoryName(row, pr.repositoryFullName),
       );
       if (legacy && legacy.id !== id) {
@@ -549,6 +555,25 @@ export class Store {
         this.db.prepare('UPDATE reviews SET pull_request_id = ? WHERE pull_request_id = ?').run(id, legacy.id);
         this.db.prepare('UPDATE check_runs SET pull_request_id = ? WHERE pull_request_id = ?').run(id, legacy.id);
         this.db.prepare('UPDATE activity_events SET pr_id = ? WHERE pr_id = ?').run(id, legacy.id);
+        // PR conversation rows must move too: pr_comments/pr_review_threads
+        // carry ON DELETE CASCADE from pull_requests, so deleting the legacy
+        // row without moving them silently destroys synchronized comments
+        // (observed live: rows vanished between two conversation syncs).
+        // Drop exact duplicates under the surviving id first to respect the
+        // (pull_request_id, github_id, kind) uniqueness.
+        this.db.prepare(
+          `DELETE FROM pr_comments WHERE pull_request_id = ? AND EXISTS (
+             SELECT 1 FROM pr_comments surviving
+              WHERE surviving.pull_request_id = ? AND surviving.github_id = pr_comments.github_id
+                AND surviving.kind = pr_comments.kind)`,
+        ).run(legacy.id, id);
+        this.db.prepare('UPDATE pr_comments SET pull_request_id = ? WHERE pull_request_id = ?').run(id, legacy.id);
+        this.db.prepare(
+          `DELETE FROM pr_review_threads WHERE pull_request_id = ? AND github_id IS NOT NULL AND EXISTS (
+             SELECT 1 FROM pr_review_threads surviving
+              WHERE surviving.pull_request_id = ? AND surviving.github_id = pr_review_threads.github_id)`,
+        ).run(legacy.id, id);
+        this.db.prepare('UPDATE pr_review_threads SET pull_request_id = ? WHERE pull_request_id = ?').run(id, legacy.id);
         this.db.prepare('DELETE FROM pull_requests WHERE id = ?').run(legacy.id);
       }
     };
@@ -600,6 +625,171 @@ export class Store {
     return pullRequestId
       ? this.db.prepare('SELECT * FROM check_runs WHERE pull_request_id = ? ORDER BY started_at DESC').all(pullRequestId) as Array<Record<string, unknown>>
       : this.db.prepare('SELECT * FROM check_runs ORDER BY started_at DESC').all() as Array<Record<string, unknown>>;
+  }
+
+  // ---- PR conversation persistence -----------------------------------------
+  // Bodies must already be secret-redacted by the caller (sync layer). Ids are
+  // deterministic (`ghc:{repo}:{githubId}`) so re-syncs never duplicate rows.
+
+  upsertPrComment(comment: PrComment): void {
+    const now = nowUTC().toISOString();
+    this.db.prepare(
+      `INSERT INTO pr_comments
+         (id, github_id, pull_request_id, kind, author, body, created_at, updated_at,
+          url, in_reply_to_id, review_id, thread_id, path, line, commit_id, deleted,
+          first_seen_at, last_seen_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET
+         pull_request_id = excluded.pull_request_id,
+         author = excluded.author, body = excluded.body,
+         created_at = excluded.created_at, updated_at = excluded.updated_at,
+         url = excluded.url, in_reply_to_id = excluded.in_reply_to_id,
+         review_id = excluded.review_id,
+         thread_id = COALESCE(excluded.thread_id, pr_comments.thread_id),
+         path = excluded.path, line = excluded.line, commit_id = excluded.commit_id,
+         deleted = 0, last_seen_at = excluded.last_seen_at`,
+    ).run(
+      comment.id, comment.githubId, comment.pullRequestId, comment.kind, comment.author,
+      comment.body, utc(comment.createdAt), utc(comment.updatedAt), comment.url,
+      comment.inReplyToId, comment.reviewId, comment.threadId, comment.path,
+      comment.line, comment.commitId, now, now,
+    );
+  }
+
+  private prCommentFromRow(row: Record<string, unknown>): PrComment {
+    return {
+      id: String(row.id),
+      githubId: String(row.github_id),
+      pullRequestId: String(row.pull_request_id),
+      kind: row.kind as PrComment['kind'],
+      author: row.author as string | null,
+      body: row.body as string | null,
+      createdAt: row.created_at as string | null,
+      updatedAt: row.updated_at as string | null,
+      url: row.url as string | null,
+      inReplyToId: row.in_reply_to_id as string | null,
+      reviewId: row.review_id as string | null,
+      threadId: row.thread_id as string | null,
+      path: row.path as string | null,
+      line: row.line === null || row.line === undefined ? null : Number(row.line),
+      commitId: row.commit_id as string | null,
+      deleted: Number(row.deleted || 0) === 1,
+    };
+  }
+
+  listPrComments(pullRequestId?: string, limit = 1000): PrComment[] {
+    const rows = (pullRequestId
+      ? this.db.prepare('SELECT * FROM pr_comments WHERE pull_request_id = ? ORDER BY created_at ASC, github_id ASC LIMIT ?').all(pullRequestId, Math.max(1, Math.min(5000, limit)))
+      : this.db.prepare('SELECT * FROM pr_comments ORDER BY created_at DESC, github_id DESC LIMIT ?').all(Math.max(1, Math.min(5000, limit)))) as Array<Record<string, unknown>>;
+    return rows.map((row) => this.prCommentFromRow(row));
+  }
+
+  getPrComment(idOrGithubId: string): PrComment | null {
+    const row = this.db.prepare(
+      'SELECT * FROM pr_comments WHERE id = ? OR github_id = ? ORDER BY created_at DESC LIMIT 1',
+    ).get(idOrGithubId, idOrGithubId) as Record<string, unknown> | undefined;
+    return row ? this.prCommentFromRow(row) : null;
+  }
+
+  /** Thread assignment only — must not resurrect deletion-reconciled rows. */
+  assignPrCommentThread(commentId: string, threadId: string): void {
+    this.db.prepare('UPDATE pr_comments SET thread_id = ? WHERE id = ?').run(threadId, commentId);
+  }
+
+  /** Full-fetch reconciliation: comments absent from GitHub are marked deleted. */
+  markMissingPrCommentsDeleted(pullRequestId: string, kind: string, keepGithubIds: string[]): number {
+    const kept = new Set(keepGithubIds);
+    const rows = this.db.prepare(
+      'SELECT github_id FROM pr_comments WHERE pull_request_id = ? AND kind = ? AND deleted = 0',
+    ).all(pullRequestId, kind) as Array<{ github_id: string }>;
+    let changed = 0;
+    for (const row of rows) {
+      if (kept.has(String(row.github_id))) continue;
+      this.db.prepare(
+        `UPDATE pr_comments SET deleted = 1, last_seen_at = ?
+          WHERE pull_request_id = ? AND kind = ? AND github_id = ?`,
+      ).run(nowUTC().toISOString(), pullRequestId, kind, String(row.github_id));
+      changed++;
+    }
+    return changed;
+  }
+
+  upsertReviewThread(thread: ReviewThread): void {
+    this.db.prepare(
+      `INSERT INTO pr_review_threads
+         (id, pull_request_id, github_id, is_resolved, is_outdated, path, line, last_sync_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET
+         is_resolved = excluded.is_resolved, is_outdated = excluded.is_outdated,
+         path = excluded.path, line = excluded.line, last_sync_at = excluded.last_sync_at`,
+    ).run(
+      thread.id, thread.pullRequestId, thread.githubId,
+      thread.isResolved === null ? null : thread.isResolved ? 1 : 0,
+      thread.isOutdated === null ? null : thread.isOutdated ? 1 : 0,
+      thread.path, thread.line, nowUTC().toISOString(),
+    );
+  }
+
+  listReviewThreads(pullRequestId?: string): ReviewThread[] {
+    const rows = (pullRequestId
+      ? this.db.prepare('SELECT * FROM pr_review_threads WHERE pull_request_id = ? ORDER BY id').all(pullRequestId)
+      : this.db.prepare('SELECT * FROM pr_review_threads ORDER BY last_sync_at DESC LIMIT 1000').all()) as Array<Record<string, unknown>>;
+    return rows.map((row) => ({
+      id: String(row.id),
+      pullRequestId: String(row.pull_request_id),
+      githubId: row.github_id as string | null,
+      isResolved: row.is_resolved === null || row.is_resolved === undefined ? null : Number(row.is_resolved) === 1,
+      isOutdated: row.is_outdated === null || row.is_outdated === undefined ? null : Number(row.is_outdated) === 1,
+      path: row.path as string | null,
+      line: row.line === null || row.line === undefined ? null : Number(row.line),
+      commentGithubIds: [],
+    }));
+  }
+
+  setConversationSeen(conversationKey: string, seenAt: string): void {
+    const now = nowUTC().toISOString();
+    this.db.prepare(
+      `INSERT INTO pr_conversation_state (conversation_key, seen_at, snoozed_until, dismissed, updated_at)
+       VALUES (?, ?, NULL, 0, ?)
+       ON CONFLICT(conversation_key) DO UPDATE SET seen_at = excluded.seen_at, updated_at = excluded.updated_at`,
+    ).run(conversationKey, utc(seenAt) || seenAt, now);
+  }
+
+  snoozeConversation(conversationKey: string, until: string | null): void {
+    const now = nowUTC().toISOString();
+    this.db.prepare(
+      `INSERT INTO pr_conversation_state (conversation_key, seen_at, snoozed_until, dismissed, updated_at)
+       VALUES (?, NULL, ?, 0, ?)
+       ON CONFLICT(conversation_key) DO UPDATE SET snoozed_until = excluded.snoozed_until, updated_at = excluded.updated_at`,
+    ).run(conversationKey, until ? utc(until) : null, now);
+  }
+
+  dismissConversation(conversationKey: string): void {
+    const now = nowUTC().toISOString();
+    this.db.prepare(
+      `INSERT INTO pr_conversation_state (conversation_key, seen_at, snoozed_until, dismissed, updated_at)
+       VALUES (?, NULL, NULL, 1, ?)
+       ON CONFLICT(conversation_key) DO UPDATE SET dismissed = 1, updated_at = excluded.updated_at`,
+    ).run(conversationKey, now);
+  }
+
+  listConversationStates(): Map<string, { seenAt: string | null; snoozedUntil: string | null; dismissed: boolean; updatedAt: string }> {
+    const rows = this.db.prepare('SELECT * FROM pr_conversation_state').all() as Array<Record<string, unknown>>;
+    return new Map(rows.map((row) => [String(row.conversation_key), {
+      seenAt: row.seen_at as string | null,
+      snoozedUntil: row.snoozed_until as string | null,
+      dismissed: Number(row.dismissed || 0) === 1,
+      updatedAt: String(row.updated_at),
+    }]));
+  }
+
+  findPullRequestRow(repositoryFullName: string, number: number): { id: string; number: number; repositoryFullName: string } | null {
+    const row = this.db.prepare(
+      `SELECT pr.id AS id, pr.number AS number, r.full_name AS repository_full_name
+         FROM pull_requests pr JOIN repositories r ON r.id = pr.repository_id
+        WHERE pr.number = ? AND lower(r.full_name) = lower(?) LIMIT 1`,
+    ).get(number, repositoryFullName) as { id: string; number: number; repository_full_name: string } | undefined;
+    return row ? { id: row.id, number: Number(row.number), repositoryFullName: row.repository_full_name } : null;
   }
 
   insertFileEvent(event: { id?: string; projectId: string | null; path: string; eventType: string; occurredAt: string; sessionId?: string | null; source?: string }): string {

@@ -6,6 +6,7 @@
 
 import type { ServiceContext } from './context.js';
 import { buildAttention, type AttentionItem } from './attention.js';
+import { buildFollowUps } from './followups.js';
 import { dayWindow, weekWindow } from './time.js';
 
 export type BriefingRange = 'day' | 'week';
@@ -65,6 +66,17 @@ export interface Briefing {
   projects: BriefingProject[];
   milestones: BriefingMilestone[];
   attention: AttentionItem[];
+  prFollowUps: {
+    actionable: number;
+    actionRequired: number;
+    repliesReceived: number;
+    awaitingResponse: number;
+    unresolvedThreads: number;
+    currentUnresolvedThreads: number;
+    outdatedUnresolvedThreads: number;
+    lastSyncAt: string | null;
+    loginKnown: boolean;
+  };
   timeline: BriefingTimelineItem[];
   notes: string[];
 }
@@ -283,6 +295,33 @@ export function buildBriefing(context: ServiceContext, options: BriefingOptions 
   const attention = attentionReport.items;
   notes.push(...attentionReport.notes);
 
+  // PR conversation follow-ups (local sync only; identity comes from the
+  // recorded sync metadata so briefings never spawn network probes).
+  let prFollowUps: Briefing['prFollowUps'] = {
+    actionable: 0, actionRequired: 0, repliesReceived: 0, awaitingResponse: 0,
+    unresolvedThreads: 0, currentUnresolvedThreads: 0, outdatedUnresolvedThreads: 0,
+    lastSyncAt: null, loginKnown: false,
+  };
+  try {
+    const followUps = buildFollowUps(context, { now, login: store.getSyncMetadata('github_user')?.value ?? null });
+    prFollowUps = {
+      actionable: followUps.actionableCount,
+      actionRequired: followUps.counts.action_required + followUps.counts.my_reply_pending,
+      repliesReceived: followUps.counts.reply_received + followUps.counts.needs_review,
+      awaitingResponse: followUps.counts.awaiting_response,
+      unresolvedThreads: followUps.unresolvedThreads,
+      currentUnresolvedThreads: followUps.currentUnresolvedThreads,
+      outdatedUnresolvedThreads: followUps.outdatedUnresolvedThreads,
+      lastSyncAt: followUps.lastSyncAt,
+      loginKnown: followUps.login !== null,
+    };
+    if (!followUps.login && followUps.conversations.length > 0) {
+      notes.push('PR follow-up statuses need a recorded GitHub identity; run `dejavu sync --github` to attribute comments.');
+    }
+  } catch {
+    notes.push('PR follow-up summary unavailable from local data; other briefing sections are unaffected.');
+  }
+
   return {
     range, from, to, generatedAt: now.toISOString(),
     overview: {
@@ -300,6 +339,7 @@ export function buildBriefing(context: ServiceContext, options: BriefingOptions 
     projects,
     milestones: milestones.slice(0, options.detailed ? 200 : 40),
     attention: attention.slice(0, options.detailed ? 100 : 20),
+    prFollowUps,
     timeline,
     notes,
   };

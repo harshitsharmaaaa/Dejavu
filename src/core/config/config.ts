@@ -7,7 +7,7 @@ export interface AppConfig {
   exclusions: string[];
   retention: { commandsDays: number | null; fileEventsDays: number | null; activityEventsDays: number | null; sessionsDays: number | null };
   tracking: { enabled: boolean; paused: boolean; shellIntegration: boolean; fileMonitoring: boolean; commandRedaction: boolean; behavior: 'observed-only' };
-  github: { autoSync: boolean; syncIntervalHours: number };
+  github: { autoSync: boolean; syncIntervalHours: number; conversationLimit: number };
   history: { importOnInit: boolean };
   /** Project paths opted out of all future collection (authoritative for the shell hook). */
   optedOutProjects: string[];
@@ -21,7 +21,7 @@ export const defaultConfig: AppConfig = {
     enabled: false, paused: false, shellIntegration: false,
     fileMonitoring: false, commandRedaction: true, behavior: 'observed-only',
   },
-  github: { autoSync: true, syncIntervalHours: 24 },
+  github: { autoSync: true, syncIntervalHours: 24, conversationLimit: 0 },
   history: { importOnInit: true },
   optedOutProjects: [],
 };
@@ -58,6 +58,11 @@ export function loadConfig(path: string = getConfigPath()): AppConfig {
       github: {
         autoSync: github.autoSync !== false,
         syncIntervalHours: typeof github.syncIntervalHours === 'number' && github.syncIntervalHours > 0 ? github.syncIntervalHours : 24,
+        // 0 = discover every matching PR (bounded by hard per-query page caps
+        // in the GitHub client, not by an arbitrary total).
+        conversationLimit: typeof github.conversationLimit === 'number' && github.conversationLimit >= 0
+          ? Math.floor(github.conversationLimit)
+          : 0,
       },
       history: { importOnInit: history.importOnInit !== false },
       optedOutProjects: Array.isArray(parsed.optedOutProjects)
@@ -86,6 +91,7 @@ export const CONFIG_ALLOW_LIST: Record<string, { type: 'boolean' | 'number' | 's
   'tracking.commandRedaction': { type: 'boolean', description: 'Whether secrets are redacted before storage and export.' },
   'github.autoSync': { type: 'boolean', description: 'Whether GitHub synchronization runs during init/sync.' },
   'github.syncIntervalHours': { type: 'number', description: 'Freshness threshold for GitHub data (hours).' },
+  'github.conversationLimit': { type: 'number', description: 'Max PRs per PR-conversation sync across participation queries (0 = discover all, safety page caps still apply).' },
   'history.importOnInit': { type: 'boolean', description: 'Whether native shell history import (PSReadLine on Windows, Zsh/Bash/Fish on macOS) runs during init.' },
   'retention.commandsDays': { type: 'number', description: 'Retention window for terminal commands (null = keep forever).' },
   'retention.fileEventsDays': { type: 'number', description: 'Retention window for file events.' },

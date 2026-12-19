@@ -102,6 +102,12 @@ dejavu worktrees [--all]       # read-only worktree relationships
 dejavu branches --stale        # inactive branches (never a delete recommendation)
 dejavu branches --diverged     # branches with ahead/behind divergence
 dejavu prs --attention         # PR attention signals
+dejavu pr followups            # PR conversations needing you (replies, mentions, threads)
+dejavu pr conversations        # every tracked PR conversation with its status
+dejavu pr conversation <PR>    # read a full PR thread
+dejavu pr reply <id> "text"    # preview a reply (--yes posts it)
+dejavu pr comment <PR> "text"  # preview a new PR comment (--yes posts it)
+dejavu pr threads <PR>         # review feedback and unresolved threads
 dejavu contributions           # observed contribution metrics
 dejavu search "auth" --type commit
 dejavu sessions                # reconstructed sessions
@@ -122,6 +128,28 @@ dejavu background enable|disable|status                 # optional macOS LaunchA
 
 See [docs/CLI_REFERENCE.md](docs/CLI_REFERENCE.md) for all commands and options.
 
+### PR conversations and follow-ups
+
+DEJAVU tracks the conversations you participate in across GitHub — not just PRs you authored. Synchronization discovers PRs where you authored, commented, reviewed, or were mentioned, then stores general comments, inline review comments, review submissions, and GraphQL review-thread resolution state locally (secret-redacted; tokens are never stored). Comments posted directly on GitHub are discovered the same way as comments posted through DEJAVU.
+
+```bash
+dejavu pr followups            # inbox: ACTION REQUIRED / REPLIES / NEEDS REVIEW / AWAITING / STALE / RESOLVED
+dejavu pr followups --refresh  # fetch updates first, then show the inbox
+dejavu pr conversations        # all tracked conversations with statuses
+dejavu pr conversation owner/repo#123
+dejavu pr threads owner/repo#123
+dejavu pr reply 123456789 "Thanks — fixed in abc1234."          # preview only
+dejavu pr reply 123456789 "Thanks — fixed in abc1234." --yes    # post for real
+dejavu pr comment owner/repo#123 "Added the missing test." --yes
+dejavu pr review owner/repo#123 --event approve --message "LGTM" --yes
+dejavu pr sync                 # incremental conversation fetch (add --full to reconcile edits/deletions; --limit 0 = all PRs)
+dejavu pr snooze <conversation-key> --hours 24   # local-only inbox state
+```
+
+Statuses are **deterministic** — derived from authorship, ordering, @mentions, direct-reply links, thread resolution, PR state, and the latest review decision per reviewer. A comment waiting on a maintainer is `awaiting_response`, never "action required"; ambiguous group activity is `needs_review` rather than a guessed intent. The daily briefing (`dejavu briefing`) includes a PR follow-ups summary, and `dejavu sync --github` (including scheduled runs) refreshes conversations incrementally. Nothing is ever posted automatically: reply/comment/review commands preview first and require `--yes`.
+
+In the dashboard, press **F** for the PR Follow-ups view: grouped conversations, Enter opens the full thread, and **R** opens the reply composer (type → Enter previews → Y posts to GitHub). The composer never posts without your explicit confirmation.
+
 ### macOS background service (optional)
 
 DEJAVU never schedules background work by default. If you want periodic local sync on macOS, opt in explicitly:
@@ -136,9 +164,9 @@ The LaunchAgent runs as your logged-in user via `launchctl` without `sudo`, root
 
 ## Dashboard
 
-`dejavu` opens a full-screen Ink TUI. Navigation digits `1`–`9` are preserved from v0.2; additional views use `b` (Briefing), `a` (Attention), `c` (Contributions), `v` (Privacy) and `d` (Database). See [docs/TUI_KEYBOARD.md](docs/TUI_KEYBOARD.md).
+`dejavu` opens a full-screen Ink TUI. Navigation digits `1`–`9` are preserved from v0.2; additional views use `b` (Briefing), `a` (Attention), `c` (Contributions), `v` (Privacy), `d` (Database) and `F` (PR Follow-ups). See [docs/TUI_KEYBOARD.md](docs/TUI_KEYBOARD.md).
 
-Views: Overview, Projects, Git, Pull Requests, Timeline, Search, Sessions, Briefing, Attention, Contributions, Privacy, Database, Settings, Diagnostics.
+Views: Overview, Projects, Git, Pull Requests, PR Follow-ups, Timeline, Search, Sessions, Briefing, Attention, Contributions, Privacy, Database, Settings, Diagnostics.
 
 v0.4 enriches existing views without adding new sidebar entries: Overview shows the latest handoff and worktree count; Projects show lifecycle state; Briefing includes continuation steps; Privacy shows actual collection configuration and exclusions; Diagnostics show sync checkpoint health. v0.5's Diagnostics view additionally reports OS/architecture, active and detected shells, collector health (hooks, spool, checkpoint source), GitHub connection and last sync, permission model (user-only, no root/Full Disk Access), and optional background service state. Navigation digits and responsive width behaviour are unchanged.
 
@@ -221,6 +249,7 @@ See [docs/HANDOFF.md](docs/HANDOFF.md), [docs/PROJECT_LIFECYCLE.md](docs/PROJECT
 - `.dejavu-backup` files are intentionally retained after `shell disable` for rollback/inspection; remove them manually if you do not want them kept. A shell rc file that did not exist before `shell enable` is left as an empty file after `shell disable` rather than deleted, and a pre-existing rc file without a trailing newline keeps a trailing newline afterwards.
 - On case-sensitive APFS volumes, path matching remains conservative (normalized lowercase comparison), matching the Windows behavior.
 - Full-screen dashboard requires an interactive terminal (Windows Terminal/PowerShell on Windows; Terminal.app, iTerm2 or another TTY-capable terminal on macOS); CLI commands work in non-TTY sessions.
+- PR conversation tracking requires an authenticated GitHub CLI. General (issue) comments have no threaded-reply API on GitHub, so `pr reply` posts those as new PR comments; inline review replies post in-thread. Review-thread *resolution* comes from GraphQL when available — without it threads are grouped from comment reply links and resolution stays unknown (never guessed from code changes). Incremental sync cannot observe deletions older than its cursor; `dejavu pr sync --full` reconciles them.
 
 ## Documentation
 

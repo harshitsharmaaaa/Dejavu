@@ -43,6 +43,8 @@ import type {
 import { checkStatus, reviewStatus } from '../lib/filters.js';
 import { buildAttention as buildAttentionService } from '../../services/attention.js';
 import { parseSearchQuery, unifiedSearch } from '../../services/search.js';
+import { buildFollowUps as buildFollowUpsService } from '../../services/followups.js';
+import type { FollowUpRecord } from '../types.js';
 
 const LIMITS = {
   projects: 200,
@@ -249,6 +251,7 @@ export function emptySnapshot(): DashboardSnapshot {
     commits: [],
     branches: [],
     prs: [],
+    followUps: [],
     events: [],
     sessions: [],
     commands: [],
@@ -349,6 +352,55 @@ function attentionForSnapshot(store: Store, db: Db): AttentionItem[] {
     freshnessLabel: item.freshnessLabel,
     evidence: item.evidence,
   }));
+}
+
+/**
+ * PR follow-ups from the shared service. Identity comes from recorded sync
+ * metadata only, so snapshot loading stays free of subprocess probes.
+ */
+function followUpsForSnapshot(store: Store, db: Db): FollowUpRecord[] {
+  try {
+    const report = buildFollowUpsService(
+      { store, db, dbPath: getDatabasePath(), now: new Date() },
+      { login: store.getSyncMetadata('github_user')?.value ?? null },
+    );
+    return report.conversations.slice(0, 300).map((conversation) => {
+      const target = conversation.lastOtherGithubId
+        ? conversation.comments.find((comment) => comment.githubId === conversation.lastOtherGithubId) ?? null
+        : null;
+      return {
+        key: conversation.key,
+        kind: conversation.kind,
+        repositoryName: conversation.repositoryFullName,
+        prNumber: conversation.prNumber,
+        prTitle: conversation.prTitle,
+        prState: conversation.prState,
+        prUrl: conversation.prUrl,
+        status: conversation.status,
+        reason: conversation.reason,
+        latestActivityAt: conversation.latestActivityAt,
+        lastOtherAuthor: conversation.lastOtherAuthor,
+        lastOtherSnippet: conversation.lastOtherBody
+          ? conversation.lastOtherBody.replace(/\s+/g, ' ').trim().slice(0, 180)
+          : null,
+        threadResolved: conversation.threadResolved,
+        threadOutdated: conversation.threadOutdated === true,
+        threadPath: conversation.threadPath,
+        participantCount: conversation.participants.length,
+        commentCount: conversation.comments.length,
+        isNew: conversation.isNew,
+        snoozed: conversation.snoozed,
+        dismissed: conversation.dismissed,
+        replyTargetGithubId: conversation.lastOtherGithubId,
+        replyTargetKind: target?.kind ?? null,
+        replyTargetAuthor: target?.author ?? conversation.lastOtherAuthor,
+        threadLines: conversation.comments.slice(0, 30).map((comment) =>
+          `@${comment.author || 'unknown'} · ${comment.createdAt || 'unknown time'}${comment.path ? ` · ${comment.path}:${comment.line ?? ''}` : ''} — ${(comment.body || '(no body recorded)').replace(/\s+/g, ' ').trim().slice(0, 220)}`),
+      };
+    });
+  } catch {
+    return [];
+  }
 }
 
 /** Load one consistent snapshot of all dashboard data. */
@@ -560,6 +612,7 @@ export function loadSnapshot(): DashboardSnapshot {
       events,
       sessions,
       commands,
+      followUps: followUpsForSnapshot(store, db),
       counts: {
         projects: genuine.length,
         fixtureProjects: fixtures.length,
